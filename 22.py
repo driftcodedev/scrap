@@ -204,7 +204,8 @@ LANE_WAIT = int(env_num("LANE_WAIT_SECONDS", 25))  # how long address 1 may hold
 LANE_RETRY_SECONDS = env_num("LANE_RETRY_SECONDS", 300.0)  # off: one single try this often
 LANE = {"off_until": 0.0, "state": "", "links": 0, "posted": 0, "lost": 0}
 LANE_BUSY_SECONDS = env_num("LANE_BUSY_SECONDS", 30.0)  # after "too many requests": the next try this much later
-LANE_POST_GAP_SECONDS = env_num("LANE_POST_GAP_SECONDS", 0.55)  # reads are posted no closer together than this
+LANE_POST_GAP_SECONDS = env_num("LANE_POST_GAP_SECONDS", 0.0)  # (a pause after each post, per poster; none is needed)
+LANE_POSTERS = max(1, int(env_num("LANE_POSTERS", 8)))  # reads posted at the same time, at most
 LANE_POST_MAX_WAIT = env_num("LANE_POST_MAX_WAIT", 15.0)  # a read that waited longer isn't posted (GitHub has it)
 LANE_Q, LANE_LOCK = [], threading.Lock()  # the reads waiting to be posted: (name, bytes, when)
 LANE_KEYS = set()  # links that came over the lane and aren't in the list yet (their records stay out of the files)
@@ -3739,18 +3740,19 @@ def lane_queue(name, data):
     """Hands a finished read to the lane's poster, which posts them one after another."""
     with LANE_LOCK:
         LANE_Q.append((name, data, time.time()))
-        if not LANE.get("poster"):
-            LANE["poster"] = True
+        if LANE.get("posters", 0) < LANE_POSTERS:  # (several at once: a table's reads finish together)
+            LANE["posters"] = LANE.get("posters", 0) + 1
             threading.Thread(target=lane_poster, daemon=True).start()
 
 
 def lane_poster():
-    """Posts the waiting reads in the order they came in, never closer together than LANE_POST_GAP_SECONDS (the app's
-    side takes two a second). A read that waited over LANE_POST_MAX_WAIT seconds isn't posted: GitHub has it by then."""
+    """Posts waiting reads, oldest first, until none is left; up to LANE_POSTERS of these run at once (the app's side
+    allows a burst of 240 posts, refilled at 2 a second). A read that waited over LANE_POST_MAX_WAIT seconds isn't
+    posted: GitHub has it by then."""
     while True:
         with LANE_LOCK:
             if not LANE_Q:
-                LANE["poster"] = False
+                LANE["posters"] -= 1
                 return
             name, data, when = LANE_Q.pop(0)
         if time.time() - when > LANE_POST_MAX_WAIT:
