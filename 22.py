@@ -79,7 +79,7 @@ TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS"
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
            "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS", "RENEW_PASS", "RENEW_MINUTES", "RENEW_FIRST_MINUTES",
-           "RENEW_STEP_SECONDS", "RENEW_GAP_SECONDS")
+           "RENEW_STEP_SECONDS", "RENEW_GAP_SECONDS", "UNFINISHED_MAX_SECONDS")
 for _kv in os.environ.get("SET", "").split():
     _k, _, _v = _kv.partition("=")
     if _k in TUNABLE and re.fullmatch(r"[A-Za-z0-9.,:-]+", _v):
@@ -191,6 +191,9 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # soon as its pass is that old and takes the check, so that a scan doesn't have to. While that age isn't known (or
 # only roughly), one browser at a time tries: first when its pass is RENEW_FIRST_MINUTES old, then RENEW_STEP_SECONDS
 # older each time. Only for RENEW_MINUTES after the run started or the list last changed.
+# UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
+# after it had finished loading) is waited for this long at most, counted from when the read first appeared.
+UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
 RENEW_PASS = env_bool("RENEW_PASS", False)
 RENEW_MINUTES = env_num("RENEW_MINUTES", 150.0)
 RENEW_GAP_SECONDS = env_num("RENEW_GAP_SECONDS", 150.0)  # never more often than this, per browser and site
@@ -2116,7 +2119,7 @@ class Worker:
                 return
             settle = t.get("settle") or self.job.settle_for(site)
             start, last, since, changes = time.time(), None, None, 0
-            look = start + 1.0
+            look, hold, prev = start + 1.0, False, None
             while True:
                 if FAST_PAGE and last is None and (wall or look <= time.time() <= opened + 7):
                     look = time.time() + 1.0
@@ -2130,19 +2133,22 @@ class Worker:
                 sig = json.dumps(found, sort_keys=True)
                 now = time.time()
                 if found and sig == last:
-                    if now - since >= settle:
+                    if now - since >= settle and not (hold and now - t["first"] < UNFINISHED_MAX_SECONDS):
                         break
                 elif found:
                     if last is None:
                         t["first"] = now
-                    else:
-                        changes += 1
-                    last, since, t["last"] = sig, now, now
+                    elif not self.job.learn_gone(site, prev, found):  # (only the awaited piece went: that's the
+                        changes += 1  # page finishing, not a read that changed)
+                    last, since, t["last"], prev = sig, now, now, found
+                    hold = UNFINISHED_MAX_SECONDS > 0 and self.job.unfinished(site, found)
                 if not found and now - start > READ_WAIT_SECONDS * patience:
                     break
                 if found and now - start > READ_WAIT_SECONDS + 30:
                     break
                 await asyncio.sleep(POLL_SECONDS)
+            if found and UNFINISHED_MAX_SECONDS > 0 and site in self.job.volatile:
+                self.job.waited_out(site, found)
             if found and self.nav_go:
                 t["go"] = self.nav_go
                 asyncio.ensure_future(self.nav_times(page, t))  # (never holds the read up)
@@ -2383,6 +2389,20 @@ class Worker:
             return kind, {}
 
 
+def is_empty(v):
+    return v is None or v == "" or v == [] or v == {}
+
+
+def went_away(old, new):
+    """The names of the pieces that were filled in `old` and are empty (or gone) in `new`, for the same read."""
+    names = set()
+    for key, rec in (new or {}).items():
+        before = (old or {}).get(key)
+        if isinstance(before, dict) and isinstance(rec, dict):
+            names.update(k for k, v in before.items() if k != "read_at" and not is_empty(v) and is_empty(rec.get(k)))
+    return names
+
+
 def read_diff(old, new):
     """How a newer read differs from the one taken before - numbers only: (fields added, dropped, filled in, emptied,
     changed, characters more or fewer)."""
@@ -2423,7 +2443,8 @@ async def late_update(worker):
         return True
     if found:
         job.saver.add(found, "")
-        job.steady_note(site, row, True, late=True)
+        if not job.learn_gone(site, worker.last_reads, found, row):
+            job.steady_note(site, row, True, late=True)
         job.clock.mark(HOW["late"], row=row, taken=time.time(), browser=worker.n, bytes=len(json.dumps(found)))
         try:
             a, d, f, e, c, n = read_diff(worker.last_reads, found)
@@ -2561,6 +2582,9 @@ class Job:
         self.later = {}  # LATER_TRIES: link -> rounds it has failed so far
         self.site_rest = {}  # site -> minutes of its last rest (doubles while it keeps limiting this address)
         self.site_rest_until = {}  # site -> time its rest ends
+        self.volatile = {}  # site -> names of pieces the page takes away again once it has finished loading
+        self.vol_stuck = {}  # (site, name) -> reads in a row that still held the piece when their wait was over
+        self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
         self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
         self.probed = {}  # site -> when a browser last tried whether a pass of that age still works
@@ -2629,6 +2653,39 @@ class Job:
         if SETTLE_FAST_SECONDS < SETTLE_SECONDS and site not in self.unsteady and steady:
             return SETTLE_FAST_SECONDS
         return SETTLE_SECONDS
+
+    def learn_gone(self, site, old, new, row=None):
+        """The read `new` replaced `old` (same page, a little later). Pieces that were filled and are empty now are
+        ones the page takes away once it has finished loading: reads from this site are then waited for until they
+        are gone. True if `new` differs from `old` in nothing else."""
+        gone = went_away(old, new)
+        if not gone or UNFINISHED_MAX_SECONDS <= 0:
+            return False
+        known = self.volatile.setdefault(site, set())
+        if not gone <= known:
+            known.update(gone)
+            say(f"{'Row ' + str(row) + ': the' if row else 'The'} page took a piece of its read away again after it "
+                f"had finished loading. Reads from site {self.site_no(site)} are now waited for until that piece is "
+                f"gone ({UNFINISHED_MAX_SECONDS:g} s at most), so only the finished read is saved.")
+        a, d, f, e, c, _ = read_diff(old, new)
+        return not (a or f or c)
+
+    def unfinished(self, site, found):
+        """True if the read still holds a piece that this site's pages take away once they have finished loading."""
+        names = self.volatile.get(site)
+        return bool(names) and any(not is_empty(rec.get(k)) for rec in (found or {}).values() if isinstance(rec, dict)
+                                   for k in names)
+
+    def waited_out(self, site, found):
+        """A read was taken although such a piece was still there after the full wait. Three in a row for one piece:
+        it belongs to those pages after all, and reads are no longer held up for it."""
+        for k in list(self.volatile.get(site, ())):
+            held = any(isinstance(rec, dict) and not is_empty(rec.get(k)) for rec in (found or {}).values())
+            n = self.vol_stuck[(site, k)] = (self.vol_stuck.get((site, k), 0) + 1) if held else 0
+            if n >= 3:
+                self.volatile[site].discard(k)
+                say(f"A piece that site {self.site_no(site)}'s pages were seen to take away stayed on three reads in a "
+                    "row - reads are no longer held up for it.")
 
     def site_no(self, site):
         if site not in self.site_names:
@@ -3230,6 +3287,9 @@ def settle_prior():
     return False
 
 
+VOLATILE_MEMO = {}  # site -> pieces its pages take away (from the memo file)
+
+
 def warm_memory():
     """WARM_FILE: the links kept (scrambled) from earlier runs to warm up with: {site: [links]}."""
     if not (WARM and WARM_FILE and LINK_KEY):
@@ -3237,6 +3297,10 @@ def warm_memory():
     try:
         with open(os.path.join(STATUS_DIR, WARM_FILE), encoding="utf-8") as f:
             memo = json.loads(unseal(f.read()) or "{}")
+        VOLATILE_MEMO.clear()
+        for s, names in (memo.pop("~pieces", None) or {}).items():
+            if isinstance(names, list):
+                VOLATILE_MEMO[str(s)] = {str(n) for n in names[:8]}
         memo = {str(s): [str(u) for u in v][:12] for s, v in memo.items() if isinstance(v, list) and v}
     except (OSError, ValueError, AttributeError):
         return {}
@@ -3261,8 +3325,10 @@ async def save_progress(job, final=False):
             what.append(f"{TIMING_FILE}: {len(rows)} stopwatch row{'s' if len(rows) != 1 else ''}")
     if WARM and WARM_FILE and LINK_KEY and PART == 1 and not DRILL:
         memo = {s: v[:12] for s, v in job.warm_links.items() if v}
-        if memo and memo != job.warm_memo and (final or time.time() - job.warm_saved > 1800):
-            files[WARM_FILE] = seal(json.dumps(memo))
+        pieces = {s: sorted(v) for s, v in job.volatile.items() if v}
+        if memo and ((memo != job.warm_memo and (final or time.time() - job.warm_saved > 1800))
+                     or pieces != job.vol_saved):
+            files[WARM_FILE] = seal(json.dumps(dict(memo, **({"~pieces": pieces} if pieces else {}))))
         else:
             memo = None
     if not files:
@@ -3273,7 +3339,7 @@ async def save_progress(job, final=False):
         if MY_NAME in files:
             job.pushed = text
         if memo is not None:
-            job.warm_memo, job.warm_saved = memo, time.time()
+            job.warm_memo, job.warm_saved, job.vol_saved = memo, time.time(), pieces
     else:
         job.clock.rows[:0] = rows  # (they go up with the next save)
 
@@ -3460,6 +3526,9 @@ async def open_links():
         say(f"The latest reads on the stopwatch all came in whole, so a read counts as finished after "
             f"{SETTLE_FAST_SECONDS:g} s without changing (not {SETTLE_SECONDS:g}).")
     job.warm_memo = warm_memory()
+    if UNFINISHED_MAX_SECONDS > 0:
+        job.volatile = {s: set(v) for s, v in VOLATILE_MEMO.items()}
+        job.vol_saved = {s: sorted(v) for s, v in job.volatile.items() if v}
     in_drill = {u for _, u in drill}
     job.note_warm([(r, u) for r, u in links if u not in in_drill], job.warm_memo)
     if DRILL and WARM:  # a site only the test's own links are on: the browsers warm up on those

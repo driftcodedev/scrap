@@ -115,6 +115,8 @@ env:
   SETTLE_FAST_SECONDS: "1.5" # ...or this long, once the last SETTLE_AFTER reads all came in whole
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
+  UNFINISHED_MAX_SECONDS: "10" # a read that still holds a piece its site's pages were seen to take away again
+                               # is waited for this long at most, so only the finished read is saved
   WARM: "true" # browsers open when the run starts and pass Cloudflare's check before a scan comes in
   WARM_AGAIN_MINUTES: "20"
   RENEW_PASS: "true" # a browser with nothing to do gets Cloudflare's pass anew when its own is as old as passes last
@@ -136,7 +138,7 @@ env:
   PAGE_ERROR_TRIES: "4" # ...up to this many browsers in all
   LATER_TRIES: "4" # a link that still failed is tried again this many times, 45 s, 90 s, 3 min and 6 min later
   LATER_SECONDS: "45"
-  START_GAP_SECONDS: "0.25" # between two pages' starts (so 12 pages don't start in the same instant)
+  START_GAP_SECONDS: "0.1"  # between two pages' starts (so 12 pages don't start in the same instant)
   PROXY_REST_SECONDS: "120" # an address the proxy didn't let through rests this long
   END_GRACE_SECONDS: "120" # a browser still busy this long after nothing is left is stopped
   RESPONSE_MAX_SECONDS: "5" # once a read is in, it doesn't wait for the browser tool's own summary of the page
