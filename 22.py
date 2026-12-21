@@ -77,7 +77,8 @@ TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS"
            "LIGHT", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
-           "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS")
+           "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
+           "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS")
 for _kv in os.environ.get("SET", "").split():
     _k, _, _v = _kv.partition("=")
     if _k in TUNABLE and re.fullmatch(r"[A-Za-z0-9.,:-]+", _v):
@@ -211,6 +212,10 @@ DRILL_WAIT_SECONDS = env_num("DRILL_WAIT_SECONDS", 240.0)
 DRILL_MAX_SECONDS = env_num("DRILL_MAX_SECONDS", 180.0)
 DRILL_HOLD_SECONDS = env_num("DRILL_HOLD_SECONDS", 240.0)  # a machine not up at that moment may hold its links this long
 SHARE_PARALLEL = env_bool("SHARE_PARALLEL", False)  # the copy to share is saved at the same moment as the inbox's
+# TREE_SAVE: both repos hold a few hundred thousand reads, and the usual save goes through the whole list of them
+# (30 MB, read and written twice a save). With TREE_SAVE only the one folder's own list and the top one are built
+# again - a few hundredths of a second however big the rest is. If that can't be done, the usual way is used.
+TREE_SAVE = env_bool("TREE_SAVE", False)
 HOP_FAST = env_bool("HOP_FAST", False)  # a blocked link goes straight to another browser (never waits for an address)
 REAL_CHROME = env_bool("REAL_CHROME", False)  # (for testing: the installed Chrome instead of the bundled browser)
 if DRILL:  # (a speed test doesn't watch the list, so nothing can look "cleared" to it)
@@ -789,6 +794,169 @@ def push_reads(files):
     return 0
 
 
+# ---------- TREE_SAVE: a save that doesn't go through the whole list of files ----------
+SAVE_TOOK = {"inbox": [], "inbox send": [], "share": [], "share send": []}  # seconds per save, for the run's last lines
+TREE_LOCK = threading.Lock()
+
+
+def git_out(args, cwd, stdin=None, extra=None, timeout=120):
+    """git for the small steps below: (it worked, what it printed). Error text is kept apart, so a listing comes back
+    clean."""
+    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0", **(extra or {})), start_new_session=True, **feed)
+    return r.returncode == 0, (r.stdout or "") if r.returncode == 0 else mask(r.stderr or r.stdout or "")
+
+
+def one_folder(folder):
+    """True if `folder` is a single folder at the top of its repo (what TREE_SAVE can do)."""
+    return TREE_SAVE and bool(folder) and "/" not in folder and folder not in (".", "..")
+
+
+def store_blobs(cwd, files):
+    """Stores the contents of the files [(name, bytes)] in the copy at cwd. Returns [(its id there, name)]."""
+    os.makedirs(WORK, exist_ok=True)
+    stage = tempfile.mkdtemp(dir=WORK, prefix="blobs-")
+    try:
+        paths = []
+        for i, (_, data) in enumerate(files):
+            paths.append(os.path.join(stage, str(i)))
+            with open(paths[-1], "wb") as f:
+                f.write(data)
+        ok, out = git_out(["hash-object", "-w", "--stdin-paths"], cwd, stdin="\n".join(paths) + "\n")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    ids = out.split()
+    if not ok or len(ids) != len(files) or not all(re.fullmatch(r"[0-9a-f]{40,64}", i) for i in ids):
+        raise RuntimeError(out.strip()[:150] or "couldn't store the files")
+    return [(i, name) for i, (name, _) in zip(ids, files)]
+
+
+def tree_list(cwd, tree):
+    """{name: what it is} for the folder listing `tree`."""
+    ok, out = git_out(["ls-tree", "-z", tree], cwd)
+    if not ok:
+        raise RuntimeError(out.strip()[:150] or "couldn't list a folder")
+    found = {}
+    for line in out.split("\0"):
+        if line:
+            what, _, name = line.partition("\t")
+            found[name] = what
+    return found
+
+
+def tree_make(cwd, listing):
+    """The id of the folder listing {name: what it is}."""
+    ok, out = git_out(["mktree", "-z", "--missing"], cwd, stdin="".join(f"{w}\t{n}\0" for n, w in listing.items()))
+    if not ok or not re.fullmatch(r"[0-9a-f]{40,64}", out.strip()):
+        raise RuntimeError(out.strip()[:150] or "couldn't build a folder's list")
+    return out.strip()
+
+
+def tree_with(cwd, base, folder, blobs, memo):
+    """The files of the entry `base` ('' = nothing there yet) with `blobs` [(id, name)] put into `folder`. Only that
+    folder's list and the top one are built again. Returns (the new tree, base's tree). memo remembers the tree of
+    the last entry saved from here (see tree_kept), so a save on top of it lists nothing again."""
+    if base and memo.get("base") == base:
+        old, top, sub = memo["tree"], dict(memo["top"]), dict(memo["sub"])
+    else:
+        old, top, sub = "", {}, {}
+        if base:
+            ok, out = git_out(["rev-parse", base + "^{tree}"], cwd)
+            if not ok:
+                raise RuntimeError(out.strip()[:150] or "couldn't read the latest entry")
+            old = out.strip()
+            top = tree_list(cwd, old)
+            if folder in top:
+                if not top[folder].startswith("040000 tree "):
+                    raise RuntimeError(f"{folder} isn't a folder in that repo")
+                sub = tree_list(cwd, top[folder].split()[2])
+    for i, name in blobs:
+        sub[name] = f"100644 blob {i}"
+    top[folder] = f"040000 tree {tree_make(cwd, sub)}"
+    new = tree_make(cwd, top)
+    memo["next"] = (new, top, sub)
+    return new, old
+
+
+def tree_kept(memo, entry):
+    """`entry` was saved with the tree tree_with() built last: the next save on top of it lists nothing again."""
+    new, top, sub = memo.pop("next")
+    memo.update(base=entry, tree=new, top=top, sub=sub)
+
+
+INBOX_LIGHT = os.path.join(WORK, "inbox-light")
+INBOX_MEMO = {}
+
+
+def inbox_light_open():
+    """TREE_SAVE: the copy of the inbox kept for this way of saving (its structure only, none of the reads).
+    Returns (the inbox's branch, its latest entry)."""
+    folder = INBOX_LIGHT
+    if not os.path.isdir(os.path.join(folder, ".git")):
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(WORK, exist_ok=True)
+        rc, out = git(["clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", inbox_url(), folder])
+        if rc != 0:
+            shutil.rmtree(folder, ignore_errors=True)
+            if any(w in out.lower() for w in AUTH_WORDS):
+                raise Stop(f"GitHub turned down {KEY_WHERE}: it's wrong, expired, or can't write to {INBOX_REPO}.")
+            raise RuntimeError(out.strip()[:150] or "couldn't get a copy of the inbox")
+    ok, out = git_out(["rev-parse", "--abbrev-ref", "origin/HEAD"], folder)
+    branch = out.strip().split("/", 1)[1] if ok and "/" in out.strip() else "main"
+    ok, out = git_out(["rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"], folder)
+    if not ok or not out.strip():
+        raise RuntimeError("the inbox copy has no latest entry")
+    return branch, out.strip()
+
+
+def inbox_light_fetch(branch):
+    return git(["fetch", "-q", "--depth", "1", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+               cwd=INBOX_LIGHT, timeout=120)[0] == 0
+
+
+def push_reads_light(files):
+    """TREE_SAVE: saves the files [(name, bytes)] to the inbox repo as one new entry on top of its latest one.
+    Returns how many were saved: 0 = others kept saving in between (the reads wait for the next save), None = this
+    way doesn't work here (the usual way is used)."""
+    if not one_folder(INBOX_FOLDER):
+        return None
+    try:
+        with TREE_LOCK:
+            branch, base = inbox_light_open()
+            blobs = store_blobs(INBOX_LIGHT, files)
+            message = f"{len(files)} read{'s' if len(files) != 1 else ''} from the link opener"
+            for attempt in range(8):
+                tree, old = tree_with(INBOX_LIGHT, base, INBOX_FOLDER, blobs, INBOX_MEMO)
+                if tree == old:
+                    return len(files)  # all there already
+                ok, out = git_out(["commit-tree", tree, "-p", base, "-m", message], INBOX_LIGHT, stdin="", extra=SCRAP_WHO)
+                if not ok:
+                    raise RuntimeError(out.strip()[:150] or "couldn't make the entry")
+                new, sent = out.strip(), time.time()
+                rc, out = git(["push", "-q", "origin", f"{new}:refs/heads/{branch}"], cwd=INBOX_LIGHT)
+                if rc == 0:
+                    git_out(["update-ref", f"refs/remotes/origin/{branch}", new], INBOX_LIGHT)
+                    tree_kept(INBOX_MEMO, new)
+                    SAVE_TOOK["inbox send"].append(time.time() - sent)
+                    return len(files)
+                if any(w in out.lower() for w in AUTH_WORDS):
+                    raise Stop(f"GitHub turned down {KEY_WHERE}: it's wrong, expired, or can't write to {INBOX_REPO}.")
+                # someone else saved in between: take their latest and build on that
+                if not inbox_light_fetch(branch):
+                    raise RuntimeError("couldn't catch up with the others' saves")
+                branch, base = inbox_light_open()
+                time.sleep(random.uniform(0.05, 0.4) * (1 + attempt / 2))
+            return 0
+    except Stop:
+        raise
+    except Exception as e:
+        say(f"The lighter save didn't work ({short(e)}); saving the usual way.")
+    INBOX_MEMO.clear()
+    shutil.rmtree(INBOX_LIGHT, ignore_errors=True)  # start a fresh copy next time
+    return None
+
+
 INBOX_COPY = os.path.join(WORK, "inbox-copy")
 
 
@@ -814,6 +982,18 @@ def inbox_open():
 def inbox_freshen():
     """Brings the kept inbox copy up to date with what others saved, so the next save goes through at the first try.
     (Called when new links come in - a few seconds before their reads - never during a save.)"""
+    if one_folder(INBOX_FOLDER):
+        try:
+            with TREE_LOCK:
+                fresh = not os.path.isdir(os.path.join(INBOX_LIGHT, ".git"))
+                branch, _ = inbox_light_open()
+                if not fresh:
+                    inbox_light_fetch(branch)
+            return
+        except Stop:
+            raise
+        except Exception:
+            pass  # (the usual copy is made ready instead)
     try:
         fresh = not os.path.isdir(os.path.join(INBOX_COPY, ".git"))
         if inbox_open() and not fresh:
@@ -908,8 +1088,21 @@ def share_open():
     return out.strip() if rc == 0 else ""
 
 
-def share_entry(base, entries):
-    """One new entry: base's files plus `entries` (index lines), with nothing before it. None if nothing changes."""
+SHARE_MEMO = {}
+
+
+def share_entry(base, entries, blobs=None):
+    """One new entry: base's files plus `entries` (index lines), with nothing before it. None if nothing changes.
+    With TREE_SAVE (and blobs, the same files as [(id, name)]) only SHARE_FOLDER's list is built again."""
+    if blobs is not None and one_folder(SHARE_FOLDER):
+        tree, old = tree_with(SHARE_COPY, base, SHARE_FOLDER, blobs, SHARE_MEMO)
+        if tree == old:
+            return None
+        rc, out = share_git(["commit-tree", tree], stdin="", extra=SHARE_WHO)  # (no message)
+        if rc != 0:
+            raise RuntimeError(out.strip()[:150])
+        return out.strip()
+    SHARE_MEMO.clear()
     index = {"GIT_INDEX_FILE": os.path.join(SHARE_COPY, ".git", "share-index")}
     try:
         os.remove(index["GIT_INDEX_FILE"])
@@ -953,14 +1146,27 @@ def share_save(files):
         if rc != 0 or len(blobs) != len(files):
             raise RuntimeError(out.strip()[:150] or "couldn't store the files")
         entries = "".join(f"100644 {b}\t{SHARE_FOLDER}/{name}\n" for b, (name, _) in zip(blobs, files))
+        light = [(b, name) for b, (name, _) in zip(blobs, files)] if one_folder(SHARE_FOLDER) else None
         for attempt in range(8):
             base = share_open()
-            new = share_entry(base, entries)
+            try:
+                new = share_entry(base, entries, light)
+            except ShareRefused:
+                raise
+            except Exception:
+                if light is None:
+                    raise
+                light = None  # (the lighter way didn't work here: the usual way, from now on in this save)
+                new = share_entry(base, entries)
             if new is None:  # all there already
                 return
+            sent = time.time()
             rc, out = share_git(["push", "-q", f"--force-with-lease={SHARE_REF}:{base}", "origin", f"{new}:{SHARE_REF}"])
             if rc == 0:
                 share_git(["update-ref", SHARE_TIP, new])
+                if light is not None and "next" in SHARE_MEMO:
+                    tree_kept(SHARE_MEMO, new)
+                SAVE_TOOK["share send"].append(time.time() - sent)
                 return
             # it changed on GitHub since (or this copy is behind): take the latest and build on that
             rc2, out2 = share_git(["fetch", "-q", "--depth", "1", "origin", f"+{SHARE_REF}:{SHARE_TIP}"])
@@ -1047,7 +1253,9 @@ class Share:
             while self.pending and fails < 3:
                 batch, self.pending = self.pending, []
                 try:
+                    began = time.time()
                     await asyncio.to_thread(share_save, batch)
+                    SAVE_TOOK["share"].append(time.time() - began)
                     self.copied += len(batch)
                     fails = 0
                     if self.clock is not None:
@@ -1122,9 +1330,15 @@ class Saver:
             if SHARE_PARALLEL:
                 self.share.add(files)  # (the same moment as the inbox; a file that's there already is left as it is)
             try:
-                n = await asyncio.to_thread(push_reads_fast, files) if FAST_SAVE and files else None
+                began, n = time.time(), None
+                if FAST_SAVE and files:
+                    n = await asyncio.to_thread(push_reads_light, files)
+                    if n is None:
+                        n = await asyncio.to_thread(push_reads_fast, files)
                 if n is None:
                     n = await asyncio.to_thread(push_reads, files)
+                if n:
+                    SAVE_TOOK["inbox"].append(time.time() - began)
             except Stop:
                 raise
             except Exception as e:
@@ -1307,7 +1521,12 @@ def list_time():
 
 # ---------- the stopwatch ----------
 TIMING_COLS = ["run", "part", "drill", "batch", "row", "cold", "land", "seen", "start", "page", "first", "last", "taken",
-               "inbox", "share", "changes", "bytes", "browser", "busy", "fresh", "check", "tries", "how"]
+               "inbox", "share", "changes", "bytes", "browser", "busy", "fresh", "check", "tries", "how",
+               "go", "resp", "html", "dom", "load"]
+# go: the browser is told to open the page; resp: the site's first answer is there; html: the page's HTML is in;
+# dom: the page is ready for its scripts' results; load: how busy the machine is (processes wanting a processor).
+JS_NAV = ("() => { const n = performance.getEntriesByType('navigation')[0]; "
+          "return n ? [performance.timeOrigin, n.responseStart, n.responseEnd, n.domInteractive] : null; }")
 TIMING_KEEP = 6000  # rows kept in TIMING_FILE
 HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7}
 
@@ -1325,8 +1544,9 @@ def timing_text(old, rows):
     if old.strip():
         try:
             lines = csv.reader(io.StringIO(old))
-            if next(lines, []) == TIMING_COLS:
-                kept = [x for x in lines if x]
+            head = next(lines, [])
+            if head and head == TIMING_COLS[:len(head)]:  # (a file from before the newest columns keeps its rows)
+                kept = [x + [""] * (len(TIMING_COLS) - len(x)) for x in lines if x]
         except csv.Error:
             kept = []
     for d in rows:
@@ -1440,7 +1660,7 @@ class Clock:
         d["tries"] += 1
         self.parked.discard(link)
         d.setdefault("start", time.time())
-        for k in ("page", "first", "last", "taken", "changes", "bytes", "check"):
+        for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load"):
             d.pop(k, None)  # (an earlier try's)
         d.update(browser=worker.n, busy=self.job.busy)
         return d
@@ -1671,6 +1891,7 @@ class Worker:
         self.warm_next, self.warm_bad = 0.0, 0  # no warm-up before this moment; warm-ups that failed in a row
         self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
+        self.nav_go = 0.0  # when the last page was asked for
         self.ready = False  # the browser is open and the extension answers
         self.warm_page = False  # WARM: the page that's open was only opened to warm up (its read was saved long ago)
 
@@ -1897,10 +2118,24 @@ class Worker:
                 if found and now - start > READ_WAIT_SECONDS + 30:
                     break
                 await asyncio.sleep(POLL_SECONDS)
+            if found and self.nav_go:
+                t["go"] = self.nav_go
+                asyncio.ensure_future(self.nav_times(page, t))  # (never holds the read up)
             box["reads"] = found
             t["changes"] = changes
         except Exception as e:
             box["error"] = short(e)
+
+    @staticmethod
+    async def nav_times(page, t):
+        """The stopwatch's finer marks for a page that was read: when the site's first answer came, when the page's
+        HTML was in, and when the page was ready. Times only, asked of the browser."""
+        try:
+            v = await asyncio.wait_for(page.evaluate(JS_NAV), 3)
+            if v and v[0] and v[1]:
+                t.update(resp=(v[0] + v[1]) / 1000, html=(v[0] + v[2]) / 1000, dom=(v[0] + v[3]) / 1000)
+        except Exception:
+            pass
 
     async def dont_wait_for_everything(self, page):
         """Some pages never finish loading (one small piece hangs), although what your extension reads is there
@@ -1915,6 +2150,7 @@ class Worker:
 
         async def goto(url, **kwargs):
             kwargs.setdefault("wait_until", "domcontentloaded")
+            self.nav_go = time.time()
             return await real_goto(url, **kwargs)
 
         async def wait_for_load_state(state=None, **kwargs):
@@ -2062,6 +2298,10 @@ class Worker:
                         pass  # the read is kept anyway; at worst it's saved twice
                     now = time.time()
                     t.update(taken=now, bytes=len(json.dumps(reads)))
+                    try:
+                        t["load"] = os.getloadavg()[0]
+                    except (OSError, AttributeError):
+                        pass
                     job.steady_note(site, row, bool(t.get("changes")))
                     self.proven = self.warmed[site] = now
                     self.bad_pages = 0
@@ -2688,6 +2928,14 @@ def report(job, final=False):
     if job.saver.share.on:
         line += f" {job.saver.share.copied} copied to {share_name()}."
     say(line)
+    if final and (SAVE_TOOK["inbox"] or SAVE_TOOK["share"]):
+        took = []
+        for name, k in (("the inbox repo", "inbox"), (share_name(), "share")):
+            v, s = SAVE_TOOK[k], SAVE_TOOK[k + " send"]
+            if v:
+                took.append(f"{name} {sum(v) / len(v):.1f} s a save ({len(v)} saves, longest {max(v):.1f} s"
+                            + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
+        say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}.")
     if final and USE_PROXY and pages and job.by_type:
         top = sorted(job.by_type.items(), key=lambda kv: -kv[1])[:6]
         say("Data per page by type: " + ", ".join(f"{k} {v / 1e3 / pages:.0f} KB" for k, v in top)

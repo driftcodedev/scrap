@@ -98,12 +98,13 @@ env:
   RUN_MINUTES: "300" # a run stops after this long (GitHub's limit is 6 hours); the next one carries on
   KEEP_GOING: "true" # start the next run straight away if scans are left (or a show is still on)
   WATCH_MINUTES: "120" # stay open this long after the last scan, looking for new ones
-  WATCH_EVERY: "4" # seconds between looks...
-  WATCH_HOT_EVERY: "1.5" # ...and for 15 minutes after a scan came in
+  WATCH_EVERY: "2" # seconds between looks...
+  WATCH_HOT_EVERY: "1" # ...and for 15 minutes after a scan came in
   WATCH_HOT_MINUTES: "15"
   RESTART_ON_CLEAR: "true" # scans.csv cleared for a new show: open every scan in it again
   FAST_SAVE: "true" # save each read as soon as it's read
   SHARE_PARALLEL: "true" # ...to scan-results at the same moment as to the inbox
+  TREE_SAVE: "true" # a save builds only the scans folder's own list again, not the repo's whole list of files
   BATCH: "1"
   PAUSE_SECONDS: "1-3" # a browser's wait between two pages, in seconds
   READ_WAIT_SECONDS: "25"
