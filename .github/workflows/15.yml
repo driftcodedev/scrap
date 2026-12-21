@@ -7,17 +7,17 @@
 # one entry with no message, so it shows the reads and nothing else. Once the list is done, the run stays open 2 hours
 # and looks for new scans every few seconds. It also checks every 3 hours, in case a start signal was missed.
 #
-# TWO MACHINES, TWENTY BROWSERS EACH (since 2026-12-21): up to 40 pages open at once. The list is given out in blocks
-# of 20 rows - the first block to machine 1, the next to machine 2, and so on - so a table of scans usually sits on
-# one machine, which saves it without another machine saving at the same moment (two machines saving at once cost
-# 15 s and more in the first test). If a machine stops, the other takes over its share. Each machine has 25 of the
-# plan's addresses (machine 1: 10001, 10003, 10005...), so 5 are spare: a browser whose address fails moves to one.
-# (A third machine starts and stops at once; it's there so PARTS can be tried at 3 from the "Extra settings" box.)
+# ONE MACHINE, TWELVE BROWSERS (since 2026-12-21). What the first tests showed: a machine of GitHub's can't run 20
+# browsers well (pages took 15 to 70 s to open instead of 2 to 6); two machines saving at the same moment get in each
+# other's way (15 s and more); and the cert sites drop connections when too many pages come at once. So one machine
+# reads a table of up to 12 scans all at once and saves it with nobody in its way; a bigger table goes 12 at a time.
+# It has all 50 addresses of the plan: a browser whose address fails moves straight to a spare one.
+# (A second machine starts and stops at once; it's there so PARTS can be tried at 2 from the "Extra settings" box.)
 # The list run (17.yml) also works on 10006-10050.
 #
 # WHAT KEEPS IT FROM RUNNING AWAY (since 2026-12-21, after a warm-up page that failed was tried again and again):
-#  - a browser whose warm-up page fails doesn't warm up again for 10 minutes (then 20, 40...); three failed warm-ups
-#    on a machine within 5 minutes switch warm-ups off there for 15 minutes;
+#  - a browser whose warm-up page fails moves to a spare address and tries once more; after that it doesn't warm up
+#    again for 10 minutes (then 20, 40...). Five failed warm-ups within 5 minutes switch warm-ups off for 15 minutes;
 #  - 8 pages failing to open on a machine within a minute: every browser there waits 30 s before its next page;
 #  - a link with no result after 75 s goes to another browser, and the log says where the first one was waiting;
 #  - a page that didn't load is tried again 4 s later by another browser (up to 4 browsers), and a link that still
@@ -25,7 +25,7 @@
 #  - a browser never keeps a link while it waits for an address; a run that has nothing left ends within 2 minutes.
 #
 # A link is opened once per show. Progress is kept in this repo, scrambled - each link is a code that can't be turned
-# back into the link without SCAN_SCRAMBLE_KEY: 16.csv is machine 1's, 16-2.csv machine 2's. When you
+# back into the link without SCAN_SCRAMBLE_KEY: 16.csv (a second machine would keep 16-2.csv). When you
 # clear scans.csv for a new show, the run sees the list was started over and opens every scan in it again, including
 # slabs read at earlier shows. (So don't delete single rows during a show: that looks like a new show too, and the rest
 # of the list gets read again.)
@@ -38,7 +38,7 @@
 #
 # "Run workflow" on the Actions tab has three boxes, all optional:
 #   - Speed test: a number, for example 14 or 50. The newest that-many links in scans.csv are read again, all given
-#     out at the same moment (5 minutes after the test starts, when the browsers are open and warmed
+#     out at the same moment (4 minutes after the test starts, when the browsers are open and warmed
 #     up), and the report says how long the first and the last result took. Progress isn't touched; the reads are
 #     saved as usual.
 #   - Stay open: tick it before a show. The run starts its browsers and waits for scans even with nothing to read.
@@ -87,9 +87,9 @@ permissions:
   issues: write # post the report
 
 env:
-  PARTS: "2" # machines side by side (the list under "matrix" below names one more, which stops at once)
-  BROWSERS: "20" # browsers on each machine, each on its own address
-  BLOCK: "20" # the list is given out in blocks of this many rows, machine after machine
+  PARTS: "1" # machines side by side (the list under "matrix" below names one more, which stops at once)
+  BROWSERS: "12" # browsers on the machine, each on its own address
+  BLOCK: "12" # (with more machines: the list is given out in blocks of this many rows, machine after machine)
   SPLIT: "row"
   PORTS_SPLIT: "true" # each machine gets its own share of PROXY_PORTS
   LIMIT: "0" # no limit per run
@@ -116,9 +116,10 @@ env:
   HOP_FAST: "true" # a blocked link goes straight to another browser
   TROUBLE_PER_MINUTE: "8" # this many pages failing to open on a machine within a minute...
   TROUBLE_PAUSE_SECONDS: "30" # ...and every browser there waits this long before its next page
-  WARM_OFF_MINUTES: "15" # ...and warm-ups are off this long (also after 3 failed warm-ups within 5 minutes)
-  WARM_AT_ONCE: "4" # warm-up pages open at the same moment on a machine
-  WARM_GAP_SECONDS: "0.7"
+  WARM_OFF_MINUTES: "15" # ...and warm-ups are off this long (also after WARM_FAILS_OFF failed warm-ups in 5 minutes)
+  WARM_FAILS_OFF: "5"
+  WARM_AT_ONCE: "2" # warm-up pages open at the same moment on a machine
+  WARM_GAP_SECONDS: "1.5"
   WARM_RETRY_MINUTES: "10" # a browser whose warm-up failed warms up again after this long (twice as long each time)
   WARM_MAX_SECONDS: "60"
   LOOKUP_MAX_SECONDS: "75" # a link with no result after this long goes to another browser
@@ -129,7 +130,7 @@ env:
   PAGE_ERROR_TRIES: "4" # ...up to this many browsers in all
   LATER_TRIES: "4" # a link that still failed is tried again this many times, 45 s, 90 s, 3 min and 6 min later
   LATER_SECONDS: "45"
-  START_GAP_SECONDS: "0.15" # between two pages' starts on a machine (so 20 pages don't start in the same instant)
+  START_GAP_SECONDS: "0.25" # between two pages' starts (so 12 pages don't start in the same instant)
   PROXY_REST_SECONDS: "120" # an address the proxy didn't let through rests this long
   END_GRACE_SECONDS: "120" # a browser still busy this long after nothing is left is stopped
   NO_READ_FAILS: "false" # a scan with nothing on its page (a misread barcode) doesn't count toward stopping the run
@@ -150,12 +151,12 @@ env:
   LINK_COLUMN: "0"
   REPO_DIR: work
   STATUS_FILE: ${{ github.workspace }}/code/16.csv
-  STATUS_PER_PART: "true" # machine 1 keeps 16.csv, machine 2 16-2.csv
+  STATUS_PER_PART: "true" # the machine keeps 16.csv (a second one would keep 16-2.csv)
   STATUS_PUSH_SECONDS: "60"
   TIMING_FILE: "20.csv" # the stopwatch
   WARM_FILE: "21.txt"
   DRILL: ${{ inputs.drill }}
-  DRILL_WAIT_SECONDS: "300" # a speed test's links are given out this long after the test started
+  DRILL_WAIT_SECONDS: "240" # a speed test's links are given out this long after the test started
   WARM_START: ${{ inputs.warm }}
   SET: ${{ inputs.set }}
 
@@ -167,16 +168,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2]
     env:
       PART: ${{ matrix.part }}
     outputs:
       more_1: ${{ steps.open.outputs.more_1 }}
       more_2: ${{ steps.open.outputs.more_2 }}
-      more_3: ${{ steps.open.outputs.more_3 }}
       again_1: ${{ steps.open.outputs.again_1 }}
       again_2: ${{ steps.open.outputs.again_2 }}
-      again_3: ${{ steps.open.outputs.again_3 }}
     steps:
       - name: Get the code and the progress
         uses: actions/checkout@v4
@@ -343,8 +342,8 @@ jobs:
         if: env.KEEP_GOING == 'true' && inputs.drill == ''
         env:
           GH_TOKEN: ${{ github.token }}
-          MORE: "${{ needs.open.outputs.more_1 }} ${{ needs.open.outputs.more_2 }} ${{ needs.open.outputs.more_3 }}"
-          AGAIN: "${{ needs.open.outputs.again_1 }} ${{ needs.open.outputs.again_2 }} ${{ needs.open.outputs.again_3 }}"
+          MORE: "${{ needs.open.outputs.more_1 }} ${{ needs.open.outputs.more_2 }}"
+          AGAIN: "${{ needs.open.outputs.again_1 }} ${{ needs.open.outputs.again_2 }}"
         run: |
           case " $AGAIN " in *" true "*)
             gh workflow run 15.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f warm=true

@@ -262,6 +262,7 @@ SITE_REST_MAX_MINUTES = env_num("SITE_REST_MAX_MINUTES", 120.0)
 TROUBLE_PER_MINUTE = env_num("TROUBLE_PER_MINUTE", 0)  # this many pages failing to open on this machine within a minute:
 TROUBLE_PAUSE_SECONDS = env_num("TROUBLE_PAUSE_SECONDS", 30.0)  # ...every browser here waits this long before the next
 WARM_OFF_MINUTES = env_num("WARM_OFF_MINUTES", 15.0)  # ...and no warm-up pages for this long
+WARM_FAILS_OFF = max(1, env_num("WARM_FAILS_OFF", 3))  # this many warm-up pages failing within 5 minutes: the same
 WARM_AT_ONCE = max(1, env_num("WARM_AT_ONCE", 3))  # warm-up pages open at the same moment on this machine
 WARM_GAP_SECONDS = env_num("WARM_GAP_SECONDS", 0.0)  # at least this long between two warm-up pages' starts
 WARM_RETRY_MINUTES = env_num("WARM_RETRY_MINUTES", 10.0)  # a browser whose warm-up failed warms up again after this
@@ -2103,7 +2104,7 @@ async def warm_up(worker):
         worker.warmed[site], worker.warm_n = now, worker.warm_n + 1  # (also if it fails: tried again later)
         job.warming += 1
         job.busy += 1
-        job.warm_last, fine = now, False
+        job.warm_last, fine, moved = now, False, False
         try:
             light = LIGHT and not job.light_off and site in worker.passed
             worker.warm_page = True
@@ -2116,12 +2117,18 @@ async def warm_up(worker):
             elif kind in BLOCK_KINDS and USE_PROXY and not job.stop:
                 say(f"Browser {worker.n}: the address on port {worker.port} is being turned away - it rests "
                     f"{PORT_COOLDOWN_SECONDS // 60} min.")
+                moved = job.ports.free_now()
                 await worker.rest_address(PORT_COOLDOWN_SECONDS / 60)
         except Stop:
             raise
         except Exception as e:
             if not any(f in str(e) for f in PAGE_FAILURES + PROXY_FAILURES):
                 await worker.close()  # the browser itself may be in trouble: it's started again when it's needed
+            elif USE_PROXY and not job.stop and job.ports.free_now():  # a spare address is free: this one rests
+                port, moved = worker.port, True
+                await worker.rest_address(PORT_COOLDOWN_SECONDS / 60)
+                say(f"Browser {worker.n}: a warm-up page didn't open on port {port} - that address rests "
+                    f"{PORT_COOLDOWN_SECONDS // 60} min.")
         finally:
             job.warming -= 1
             job.busy -= 1
@@ -2129,7 +2136,8 @@ async def warm_up(worker):
             worker.warm_bad = 0
         else:  # never again straight away: this browser's next warm-up is a good while off (longer each time)
             worker.warm_bad += 1
-            worker.warm_next = time.time() + min(120.0, WARM_RETRY_MINUTES * 2 ** (worker.warm_bad - 1)) * 60
+            wait = 20.0 if moved and worker.warm_bad == 1 else min(120.0, WARM_RETRY_MINUTES * 2 ** (worker.warm_bad - 1)) * 60
+            worker.warm_next = time.time() + wait  # (once more soon only on a new address; otherwise a good while off)
             job.warm_failed()
         return True
     return False
@@ -2217,13 +2225,14 @@ class Job:
                 f"{TROUBLE_PAUSE_SECONDS:g} s before its next page, and warm-ups are off for {WARM_OFF_MINUTES:g} min.")
 
     def warm_failed(self):
-        """A warm-up page didn't open. Three within five minutes: no more warm-ups on this machine for a while."""
+        """A warm-up page didn't open. WARM_FAILS_OFF within five minutes: no more warm-ups on this machine for a
+        while."""
         now = time.time()
         self.warm_fails = [t for t in self.warm_fails if now - t < 300] + [now]
-        if len(self.warm_fails) >= 3 and now >= self.warm_off_until:
+        if len(self.warm_fails) >= WARM_FAILS_OFF and now >= self.warm_off_until:
             self.warm_off_until = now + WARM_OFF_MINUTES * 60
-            say(f"3 warm-up pages didn't open - no more warm-ups on this machine for {WARM_OFF_MINUTES:g} min. Scans "
-                "are read as they come in.")
+            say(f"{len(self.warm_fails)} warm-up pages didn't open - no more warm-ups on this machine for "
+                f"{WARM_OFF_MINUTES:g} min. Scans are read as they come in.")
 
     async def calm(self):
         """Before a page is opened: waits while pages are failing (see trouble()), and keeps START_GAP_SECONDS between
@@ -2535,7 +2544,8 @@ async def worker_loop(worker, job):
                 job.second_looks[url] = time.time() + PAGE_RETRY_SECONDS
                 job.todo.insert(0, (row, url))
                 job.kick()
-                say(f"Row {row}: {why} - it gets another try in {PAGE_RETRY_SECONDS:g} s.")
+                say(f"Row {row}: {why}" + (f" on port {worker.port}" if USE_PROXY else "")
+                    + f" - it gets another try in {PAGE_RETRY_SECONDS:g} s.")
                 if worker.bad_pages >= 2 and USE_PROXY:  # nothing loads on this address: it rests
                     port, worker.bad_pages = worker.port, 0
                     await worker.rest_address(PROXY_REST_SECONDS / 60)
