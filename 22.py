@@ -209,6 +209,60 @@ ATTACH = env_bool("ATTACH", False)  # extra keys from the page itself go into th
 ATTACH_DATA = env_bool("ATTACH_DATA", False)  # the page's own data answer for its cert goes in as the key "data"
 ATTACH_MAX_BYTES = int(env_num("ATTACH_MAX_BYTES", 20000))  # a bigger answer is left out (and its size logged once)
 ATTACH_LOOK = env_bool("ATTACH_LOOK", False)
+JS_DATA = r"""(cert) => {
+  const NUM = /(?<![0-9])[0-9]{5,9}(?![0-9])/;
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
+  const has = s => NUM.test(cert ? (s || '').split(cert).join(' ') : (s || ''));  // a number that isn't the cert
+  const uniq = a => [...new Set(a)];
+  const links = [], pictures = [], attributes = [], scripts = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    const p = u.pathname + u.search;
+    if (p.length <= 400 && has(p)) links.push(two(u.hostname) === mine ? p : u.href);
+  }
+  for (const el of document.querySelectorAll('img, source')) {
+    const s = el.getAttribute('src') || el.getAttribute('srcset') || '';
+    if (s.length <= 400 && has(s)) pictures.push(s);
+  }
+  const skip = new Set(['href', 'src', 'srcset', 'style', 'class', 'd', 'points', 'viewbox', 'transform']);
+  for (const el of document.querySelectorAll('*')) for (const a of el.attributes) {
+    if (!skip.has(a.name.toLowerCase()) && a.value.length <= 300 && has(a.value)) attributes.push(a.name + '=' + a.value);
+  }
+  for (const s of document.querySelectorAll('script:not([src])')) {
+    const t = s.textContent || '';
+    if (cert && t.includes(cert)) scripts.push(t);
+  }
+  return {links: uniq(links).slice(0, 40), pictures: uniq(pictures).slice(0, 20),
+          attributes: uniq(attributes).slice(0, 40), scripts: scripts.slice(0, 4)};
+}"""
+
+
+def page_data(parts, answers, room):
+    """The "data" key for a read: the page's own answers that name the cert, and what JS_DATA found in the page.
+    Empty parts are left out; when it wouldn't fit in `room` characters the scripts go first, then the answers.
+    Returns (data or None, the sizes of its parts)."""
+    data = {}
+    if answers:
+        data["answers"] = answers
+    for k in ("links", "pictures", "attributes", "scripts"):
+        if (parts or {}).get(k):
+            data[k] = parts[k]
+    size = lambda d: len(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+    sizes = {k: size(v) for k, v in data.items()}
+    for k in ("scripts", "answers", "attributes", "pictures", "links"):
+        if data and size(data) > room:
+            data.pop(k, None)
+    return (data or None), sizes
+
+
+def digit_lens(items, cert):
+    # {how many digits: how many different numbers}, for the 5-9 digit numbers in the items (the cert left out)
+    out = {}
+    for n in {n for s in items for n in re.findall(r"(?<![0-9])[0-9]{5,9}(?![0-9])", str(s))} - {cert}:
+        out[len(n)] = out.get(len(n), 0) + 1
+    return dict(sorted(out.items()))
+
+
 LOOK_ONLY = env_bool("LOOK_ONLY", False)  # a speed-test run that only warms up and looks: no link is read again
 JS_WHERE = r"""(certs) => {
   const NUM = /(?<![0-9])[0-9]{5,9}(?![0-9])/g;
@@ -2345,6 +2399,22 @@ class Worker:
         except Exception:
             pass
 
+    async def data_for(self, page, cert):
+        """ATTACH_DATA: (the "data" key for the read on this page or None, the sizes of its parts). Nothing is asked
+        of the site: it is what the page already holds."""
+        answers = []
+        for _, a in self.answers:
+            if len(cert) >= 6 and cert in a and len(a) <= ATTACH_MAX_BYTES:
+                try:
+                    answers.append(json.loads(a))
+                except ValueError:
+                    answers.append(a)
+        try:
+            parts = await asyncio.wait_for(page.evaluate(JS_DATA, cert if len(cert) >= 6 else ""), 3)
+        except Exception:
+            parts = {}
+        return page_data(parts, answers, ATTACH_MAX_BYTES)
+
     async def wait_for_read(self, page, box, patience=1, t=None, site=""):
         """Runs once the page is open: waits until the extension has read the page and stopped changing. With
         FAST_PAGE it also looks out for Cloudflare's check here (straight away, and each second while there's no read
@@ -2440,23 +2510,16 @@ class Worker:
                         EXTRAS.pop(next(iter(EXTRAS)))
             if found and ATTACH_DATA and not t.get("warm"):
                 for key, rec in found.items():
-                    cert = str(rec.get("cert") or "")
-                    picks = [(k, a) for k, a in self.answers if len(cert) >= 6 and cert in a]
-                    size = sum(len(a) for _, a in picks)
                     if (EXTRAS.get(key) or {}).get("spec"):
                         continue  # (a page with a spec link: its reads get that, not this)
-                    if picks and size <= ATTACH_MAX_BYTES:
-                        parsed = []  # (always a list: each answer as JSON when it is JSON, else as its text)
-                        for _, a in picks:
-                            try:
-                                parsed.append(json.loads(a))
-                            except ValueError:
-                                parsed.append(a)
-                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=parsed)
-                    elif picks and site not in self.job.too_big:
+                    data, sizes = await self.data_for(page, str(rec.get("cert") or ""))
+                    if data:
+                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=data)
+                    if sum(sizes.values()) > ATTACH_MAX_BYTES and site not in self.job.too_big:
                         self.job.too_big.add(site)
-                        say(f"Site {self.job.site_no(site)}: the page's data answer is {size:,} characters - over the "
-                            f"{ATTACH_MAX_BYTES:,} allowed, so it is left out of the reads.")
+                        say(f"Site {self.job.site_no(site)}: the data for a read came to {sum(sizes.values()):,} "
+                            f"characters (parts: {sizes}) - over the {ATTACH_MAX_BYTES:,} allowed, so the biggest "
+                            f"parts were left out.")
             if ATTACH_LOOK and t.get("warm") and site not in self.job.looked:
                 self.job.looked.add(site)
                 try:
@@ -2467,6 +2530,14 @@ class Worker:
                                 len(set(re.findall(r"(?<![0-9])[0-9]{5,9}(?![0-9])", a)) - set(certs))]
                                for k, a in self.answers])
                         + " (kind, size, names the cert?, other 5-9 digit numbers in it).")
+                    for c in certs[:1]:
+                        d, sizes = await self.data_for(page, c)
+                        lens = lambda items: digit_lens(items, c)
+                        say(f"Site {self.job.site_no(site)}: the data key for this page would be "
+                            f"{len(json.dumps(d, ensure_ascii=False, separators=(',', ':'))) if d else 0:,} characters "
+                            f"(sizes of its parts: {sizes}; how many there are: "
+                            f"{ {k: len(v) for k, v in (d or {}).items()} }; its numbers by how many digits they have: "
+                            f"{ {k: lens(v) for k, v in (d or {}).items()} }).")
                     w = await asyncio.wait_for(page.evaluate(JS_WHERE, certs), 5)
                     say(f"Where numbers sit in a site {self.job.site_no(site)} page (counts only, 5-9 digits, the cert "
                         f"left out): the cert shows {w['cert']} times in the page; links to its own site: {w['ownAll']}, "
