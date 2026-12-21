@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "LOOK_ONLY", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -208,7 +208,41 @@ LANE_SEEN = set()  # every link that came over the lane in this show (the list's
 ATTACH = env_bool("ATTACH", False)  # extra keys from the page itself go into the read's file (new keys only)
 ATTACH_DATA = env_bool("ATTACH_DATA", False)  # the page's own data answer for its cert goes in as the key "data"
 ATTACH_MAX_BYTES = int(env_num("ATTACH_MAX_BYTES", 20000))  # a bigger answer is left out (and its size logged once)
-ATTACH_LOOK = env_bool("ATTACH_LOOK", False)  # logs what a warm-up page is made of (sizes and counts, never content)
+ATTACH_LOOK = env_bool("ATTACH_LOOK", False)
+LOOK_ONLY = env_bool("LOOK_ONLY", False)  # a speed-test run that only warms up and looks: no link is read again
+JS_WHERE = r"""(certs) => {
+  const NUM = /(?<![0-9])[0-9]{5,9}(?![0-9])/g;
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
+  const html = document.documentElement.outerHTML;
+  const grab = (s, into) => { for (const n of ((s || '').match(NUM) || [])) into.add(n); };
+  const drop = s => { certs.forEach(c => s.delete(c)); return s.size; };
+  const ownL = new Set(), otherL = new Set();
+  let ownAll = 0, ownWith = 0, otherAll = 0, otherWith = 0;
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    const s = new Set(); grab(u.pathname + u.search + u.hash, s);
+    if (two(u.hostname) === mine) { ownAll++; if (s.size) { ownWith++; s.forEach(n => ownL.add(n)); } }
+    else { otherAll++; if (s.size) { otherWith++; s.forEach(n => otherL.add(n)); } }
+  }
+  const scr = new Set(); let scrN = 0, scrLen = 0, scrCert = 0;
+  for (const s of document.querySelectorAll('script:not([src])')) {
+    const t = s.textContent || ''; scrN++; scrLen += t.length; grab(t, scr);
+    if (certs.some(c => c && t.includes(c))) scrCert++;
+  }
+  const skip = new Set(['href', 'src', 'srcset', 'style', 'class', 'd', 'points', 'viewbox', 'transform']);
+  const att = new Set(), img = new Set(), txt = new Set(), hid = new Set();
+  for (const el of document.querySelectorAll('*')) for (const a of el.attributes) {
+    if (!skip.has(a.name.toLowerCase())) grab(a.value, att);
+  }
+  for (const el of document.querySelectorAll('img, source'))
+    grab((el.getAttribute('src') || '') + ' ' + (el.getAttribute('srcset') || ''), img);
+  grab(document.body ? document.body.innerText : '', txt);
+  const hidden = document.querySelectorAll('input[type=hidden]');
+  for (const el of hidden) grab(el.value, hid);
+  return {cert: certs.map(c => c ? html.split(c).length - 1 : 0), ownAll, ownWith, ownNums: drop(ownL),
+          otherAll, otherWith, otherNums: drop(otherL), scrN, scrLen, scrCert, scrNums: drop(scr),
+          attNums: drop(att), imgNums: drop(img), txtNums: drop(txt), hidden: hidden.length, hidNums: drop(hid)};
+}"""  # logs what a warm-up page is made of (sizes and counts, never content)
 EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
 JS_SPEC = r"""() => {
   for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
@@ -2082,7 +2116,8 @@ class Worker:
         self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
         self.nav_go = 0.0  # when the last page was asked for
-        self.answers = []  # ATTACH_DATA: the JSON answers the page on view got from its own site
+        self.answers = []  # ATTACH_DATA: (kind, text) of the answers the page on view got from its own site
+        self.page_url = ""
         self.pass_at = {}  # site -> when this browser last got Cloudflare's pass there (took the check)
         self.renewed = {}  # site -> when this browser last opened a page there to get a new pass
         self.last_reads = {}  # the read taken last (a later update is compared with it, in numbers)
@@ -2287,24 +2322,26 @@ class Worker:
         return True
 
     def keep_answer(self, response):
-        """ATTACH_DATA: notes the JSON answers a page asks its own site for while it loads (at most 12 a page)."""
+        """ATTACH_DATA: notes the answers the page on view asks its own site for while it loads - text of any kind
+        (JSON, HTML pieces, plain text), at most 16 a page. Nothing extra is asked of the site."""
         try:
             rq = response.request
-            if rq.resource_type not in ("xhr", "fetch") or len(self.answers) >= 12:
+            if rq.resource_type not in ("xhr", "fetch") or len(self.answers) >= 16:
                 return
-            if "json" not in (response.headers.get("content-type") or "").lower():
+            kind = (response.headers.get("content-type") or "").lower().split(";")[0].strip()
+            if kind and not (kind.startswith("text/") or any(w in kind for w in ("json", "xml", "javascript", "x-component"))):
                 return
             two = lambda u: ".".join((urlparse(u).hostname or "").split(".")[-2:])
-            if two(response.url) and two(response.url) == two(rq.frame.url):
-                asyncio.ensure_future(self.take_answer(response, self.answers))
+            if two(response.url) and two(response.url) == two(self.page_url):
+                asyncio.ensure_future(self.take_answer(response, self.answers, kind or "unnamed"))
         except Exception:
             pass
 
-    async def take_answer(self, response, into):
+    async def take_answer(self, response, into, kind):
         try:
             body = await response.body()
             if body and len(body) <= 200000:
-                into.append(body.decode("utf-8", "replace"))
+                into.append((kind, body.decode("utf-8", "replace")))
         except Exception:
             pass
 
@@ -2404,18 +2441,18 @@ class Worker:
             if found and ATTACH_DATA and not t.get("warm"):
                 for key, rec in found.items():
                     cert = str(rec.get("cert") or "")
-                    picks = [a for a in self.answers if len(cert) >= 6 and cert in a]
-                    size = sum(len(a) for a in picks)
+                    picks = [(k, a) for k, a in self.answers if len(cert) >= 6 and cert in a]
+                    size = sum(len(a) for _, a in picks)
                     if (EXTRAS.get(key) or {}).get("spec"):
                         continue  # (a page with a spec link: its reads get that, not this)
                     if picks and size <= ATTACH_MAX_BYTES:
-                        parsed = []
-                        for a in picks:
+                        parsed = []  # (always a list: each answer as JSON when it is JSON, else as its text)
+                        for _, a in picks:
                             try:
                                 parsed.append(json.loads(a))
                             except ValueError:
                                 parsed.append(a)
-                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=parsed[0] if len(parsed) == 1 else parsed)
+                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=parsed)
                     elif picks and site not in self.job.too_big:
                         self.job.too_big.add(site)
                         say(f"Site {self.job.site_no(site)}: the page's data answer is {size:,} characters - over the "
@@ -2425,10 +2462,20 @@ class Worker:
                 try:
                     await asyncio.sleep(3)
                     certs = [str(r.get("cert") or "") for r in (found or {}).values()]
-                    say(f"Site {self.job.site_no(site)}: JSON answers the page got from its own site: "
-                        + str([[len(a), "names the cert" if any(len(c) >= 6 and c in a for c in certs) else "-",
-                                len(re.findall(r"(?<![0-9])[0-9]{5,9}(?![0-9])", a))] for a in self.answers])
-                        + " (size, names the cert?, other 5-9 digit numbers in it).")
+                    say(f"Site {self.job.site_no(site)}: answers the page got from its own site: "
+                        + str([[k, len(a), "names the cert" if any(len(c) >= 6 and c in a for c in certs) else "-",
+                                len(set(re.findall(r"(?<![0-9])[0-9]{5,9}(?![0-9])", a)) - set(certs))]
+                               for k, a in self.answers])
+                        + " (kind, size, names the cert?, other 5-9 digit numbers in it).")
+                    w = await asyncio.wait_for(page.evaluate(JS_WHERE, certs), 5)
+                    say(f"Where numbers sit in a site {self.job.site_no(site)} page (counts only, 5-9 digits, the cert "
+                        f"left out): the cert shows {w['cert']} times in the page; links to its own site: {w['ownAll']}, "
+                        f"{w['ownWith']} of them hold a number ({w['ownNums']} different); links elsewhere: "
+                        f"{w['otherAll']}, {w['otherWith']} with a number ({w['otherNums']} different); scripts inside "
+                        f"the page: {w['scrN']} ({w['scrLen']:,} characters, {w['scrCert']} name the cert, "
+                        f"{w['scrNums']} different numbers); other attributes: {w['attNums']}; picture addresses: "
+                        f"{w['imgNums']}; text on view: {w['txtNums']}; hidden fields: {w['hidden']} "
+                        f"({w['hidNums']} numbers).")
                     m = await asyncio.wait_for(page.evaluate(JS_LOOK), 3)
                     say(f"What a site {self.job.site_no(site)} page is made of: {m['page']:,} characters; it asked for "
                         f"{m['asked']} answers while loading, {len(m['own'])} of them from its own site "
@@ -2536,6 +2583,7 @@ class Worker:
     async def visit(self, url, light, patience=1, t=None):
         box, over = {}, asyncio.Event()
         self.answers = []  # (a new page: its own answers only)
+        self.page_url = url
 
         async def action(page):
             try:
@@ -3874,6 +3922,16 @@ async def run_drill(job, mine):
         if any(w.ready for w in job.workers):
             held, at = time.time() - at, time.time()
     if job.stop:
+        return
+    if LOOK_ONLY:  # the warm-up pages were the point: wait for the look at each site, then end
+        limit = time.time() + 90
+        while not job.stop and time.time() < limit and any(s not in job.looked for s, v in job.warm_links.items() if v):
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(6)  # (the look itself takes a few seconds once a site is marked)
+        say("Look only: the warm-up pages were looked at; no link is read again.")
+        job.todo.clear()
+        job.drill_done = True
+        job.kick()
         return
     late = held > 0 or time.time() - at > 1
     n = sum(1 for w in job.workers if w.ready)
