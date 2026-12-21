@@ -115,6 +115,8 @@ env:
   SETTLE_FAST_SECONDS: "0.7" # ...or this long, once the last SETTLE_AFTER reads all came in whole
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
+  ATTACH: "true"           # a read's file also gets the number from the page's spec link, as the new key "spec"
+  ATTACH_LOOK: "true"      # the log says what a warm-up page is made of (sizes and counts only)
   SHARE_FIRST: "true"      # a read goes to scan-results' queue the moment it is in (not behind the inbox save)
   KEEP_FULL: "true"        # a page that drops a piece of its read again (its picture links, when a picture
                            # didn't load): the fuller read is the one saved, the emptier one never is

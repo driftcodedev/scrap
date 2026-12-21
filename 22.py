@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_LOOK", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -196,6 +196,37 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+ATTACH = env_bool("ATTACH", False)  # extra keys from the page itself go into the read's file (new keys only)
+ATTACH_LOOK = env_bool("ATTACH_LOOK", False)  # logs what a warm-up page is made of (sizes and counts, never content)
+EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
+JS_SPEC = r"""() => {
+  for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
+    const m = /\/spec\/[a-z0-9-]+\/(\d{1,12})(?:[\/?#]|$)/i.exec(a.getAttribute('href') || '');
+    if (m) return m[1];
+  }
+  return '';
+}"""
+JS_LOOK = r"""() => {
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
+  const asked = performance.getEntriesByType('resource')
+    .filter(e => e.initiatorType === 'xmlhttprequest' || e.initiatorType === 'fetch');
+  const own = asked.filter(e => { try { return two(new URL(e.name).hostname) === mine; } catch (x) { return false; } });
+  const inside = [];
+  for (const s of document.querySelectorAll('script')) {
+    const t = s.textContent || '', ty = (s.type || '').toLowerCase();
+    let kind = '';
+    if (s.id === '__NEXT_DATA__') kind = 'next-data';
+    else if (ty.includes('ld+json')) kind = 'ld-json';
+    else if (ty.includes('json')) kind = 'json';
+    else if (/__NUXT__/.test(t)) kind = 'nuxt';
+    else if (/__next_f/.test(t)) kind = 'next-flight';
+    else if (/window\.__[A-Za-z0-9_]+__\s*=/.test(t)) kind = 'state';
+    if (kind) inside.push([kind, t.length]);
+  }
+  return {page: document.documentElement.outerHTML.length, asked: asked.length,
+          own: own.map(e => e.decodedBodySize || 0), inside: inside,
+          spec: document.querySelectorAll('a[href*="/spec/"]').length};
+}"""
 SHARE_FIRST = env_bool("SHARE_FIRST", False)  # a read is handed to the share repo's queue the moment it is in
 KEEP_FULL = env_bool("KEEP_FULL", False)  # a page drops a piece of its read again: the fuller read is the one saved
 PICTURE_STANDIN = env_bool("PICTURE_STANDIN", False)  # a skipped picture gets a one-dot picture, not an error
@@ -775,9 +806,12 @@ def inbox_url():
     return INBOX_URL or f"https://x-access-token:{quote(KEY, safe='')}@github.com/{INBOX_REPO}.git"
 
 
-def file_for(rec, ms):
-    """(file name, bytes) for one read, exactly as the extension names and writes it. None if incomplete."""
+def file_for(rec, ms, extra=None):
+    """(file name, bytes) for one read, exactly as the extension names and writes it. None if incomplete.
+    ATTACH: extra keys from the page itself follow the extension's own; a key the extension wrote is never replaced."""
     rec = {k: v for k, v in rec.items() if k != "file"}
+    for k, v in (extra or {}).items():
+        rec.setdefault(k, v)
     grader = re.sub(r"[^a-z0-9-]", "", str(rec.get("grader") or "").lower())
     cert = str(rec.get("cert") or "")
     if not grader or not re.fullmatch(r"\d{4,14}", cert) or not rec.get("read_at"):
@@ -1369,7 +1403,7 @@ class Saver:
         k = (key, str(rec.get("read_at", "")))
         stamp = max(int(time.time() * 1000), self.stamps.get(k, 0) + 1)  # (a newer version: a newer name)
         self.stamps[k] = stamp
-        f = file_for(rec, stamp)
+        f = file_for(rec, stamp, EXTRAS.get(key))
         if f:
             if self.clock is not None:
                 self.clock.named(f[0], set(self.links.get(key, ())) | {link})
@@ -1385,7 +1419,7 @@ class Saver:
             files = []
             for i, (key, rec) in enumerate(batch.items()):
                 stamp = self.stamps.setdefault((key, str(rec.get("read_at", ""))), ms + i)
-                f = file_for(rec, stamp)
+                f = file_for(rec, stamp, EXTRAS.get(key))
                 if f:
                     files.append(f)
                     if self.clock is not None:
@@ -2316,6 +2350,27 @@ class Worker:
             if found and self.nav_go:
                 t["go"] = self.nav_go
                 asyncio.ensure_future(self.nav_times(page, t))  # (never holds the read up)
+            if found and ATTACH and not t.get("warm"):
+                try:
+                    spec = await asyncio.wait_for(page.evaluate(JS_SPEC), 2)
+                except Exception:
+                    spec = ""
+                for key in found:
+                    if spec:
+                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, spec=str(spec))
+                    if len(EXTRAS) > 5000:
+                        EXTRAS.pop(next(iter(EXTRAS)))
+            if ATTACH_LOOK and t.get("warm") and site not in self.job.looked:
+                self.job.looked.add(site)
+                try:
+                    await asyncio.sleep(3)
+                    m = await asyncio.wait_for(page.evaluate(JS_LOOK), 3)
+                    say(f"What a site {self.job.site_no(site)} page is made of: {m['page']:,} characters; it asked for "
+                        f"{m['asked']} answers while loading, {len(m['own'])} of them from its own site "
+                        f"(sizes {sorted(m['own'], reverse=True)[:8]}); data inside the page: {m['inside'][:8]}; "
+                        f"spec links: {m['spec']}.")
+                except Exception as e:
+                    say(f"Couldn't look at what a site {self.job.site_no(site)} page is made of ({short(e)}).")
             box["reads"] = found
             t["changes"] = changes
         except Exception as e:
@@ -2757,6 +2812,7 @@ class Job:
         self.vol_stuck = {}  # (site, name) -> reads in a row that still held the piece when their wait was over
         self.vol_dropped = {}  # site -> pieces this run stopped waiting for (they stayed three reads in a row)
         self.kept_full = set()  # rows whose later, emptier read was left out
+        self.looked = set()  # ATTACH_LOOK: sites whose page make-up is in the log
         self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
         self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
