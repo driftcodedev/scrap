@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "UNFINISHED_GIVE_UP", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -195,6 +195,7 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+UNFINISHED_GIVE_UP = max(1, int(env_num("UNFINISHED_GIVE_UP", 12)))  # this many reads in a row kept the piece: it stays
 RENEW_PASS = env_bool("RENEW_PASS", False)
 RENEW_MINUTES = env_num("RENEW_MINUTES", 150.0)
 RENEW_GAP_SECONDS = env_num("RENEW_GAP_SECONDS", 150.0)  # never more often than this, per browser and site
@@ -2192,18 +2193,24 @@ class Worker:
                     if now - since >= settle and not (hold and now - t["first"] < UNFINISHED_MAX_SECONDS):
                         break
                 elif found:
+                    done = False
                     if last is None:
                         t["first"] = now
-                    elif not self.job.learn_gone(site, prev, found):  # (only the awaited piece went: that's the
-                        changes += 1  # page finishing, not a read that changed)
-                    last, since, t["last"], prev = sig, now, now, found
-                    hold = UNFINISHED_MAX_SECONDS > 0 and self.job.unfinished(site, found)
+                    elif self.job.learn_gone(site, prev, found):
+                        done = True  # only the awaited piece went: that's the page finishing, not a read that changed
+                    else:
+                        changes += 1
+                    last, t["last"], prev = sig, now, found
+                    if not done or since is None:
+                        since = now  # (a read that only finished is taken as soon as the rest has been still long enough)
+                    hold = (UNFINISHED_MAX_SECONDS > 0 and not t.get("warm")
+                            and self.job.unfinished(site, found))
                 if not found and now - start > READ_WAIT_SECONDS * patience:
                     break
                 if found and now - start > READ_WAIT_SECONDS + 30:
                     break
                 await asyncio.sleep(POLL_SECONDS)
-            if found and UNFINISHED_MAX_SECONDS > 0 and site in self.job.volatile:
+            if found and UNFINISHED_MAX_SECONDS > 0 and site in self.job.volatile and not t.get("warm"):
                 self.job.waited_out(site, found)
             if found and self.nav_go:
                 t["go"] = self.nav_go
@@ -2540,7 +2547,7 @@ async def warm_up(worker):
         worker.warmed[site], worker.warm_n = now, worker.warm_n + 1  # (also if it fails: tried again later)
         job.warming += 1
         job.busy += 1
-        job.warm_last, fine, moved, tw = now, False, False, {"settle": 0.3}
+        job.warm_last, fine, moved, tw = now, False, False, {"settle": 0.3, "warm": 1}
         try:
             light = LIGHT and not job.light_off and site in worker.passed
             worker.warm_page = True
@@ -2734,16 +2741,16 @@ class Job:
                                    for k in names)
 
     def waited_out(self, site, found):
-        """A read was taken although such a piece was still there after the full wait. Three in a row for one piece:
-        it belongs to those pages after all, and reads are no longer held up for it."""
+        """A read was taken although such a piece was still there after the full wait. UNFINISHED_GIVE_UP in a row
+        for one piece: it belongs to those pages after all, and reads are no longer held up for it."""
         for k in list(self.volatile.get(site, ())):
             held = any(isinstance(rec, dict) and not is_empty(rec.get(k)) for rec in (found or {}).values())
             n = self.vol_stuck[(site, k)] = (self.vol_stuck.get((site, k), 0) + 1) if held else 0
-            if n >= 3:
+            if n >= UNFINISHED_GIVE_UP:
                 self.volatile[site].discard(k)
                 self.vol_dropped.setdefault(site, set()).add(k)
-                say(f"A piece that site {self.site_no(site)}'s pages were seen to take away stayed on three reads in a "
-                    "row - reads are no longer held up for it.")
+                say(f"A piece that site {self.site_no(site)}'s pages were seen to take away stayed on "
+                    f"{UNFINISHED_GIVE_UP} reads in a row - reads are no longer held up for it.")
 
     def site_no(self, site):
         if site not in self.site_names:

@@ -115,7 +115,7 @@ env:
   SETTLE_FAST_SECONDS: "1.5" # ...or this long, once the last SETTLE_AFTER reads all came in whole
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
-  UNFINISHED_MAX_SECONDS: "10" # a read that still holds a piece its site's pages were seen to take away again
+  UNFINISHED_MAX_SECONDS: "16" # a read that still holds a piece its site's pages were seen to take away again
                                # is waited for this long at most, so only the finished read is saved
   WARM: "true" # browsers open when the run starts and pass Cloudflare's check before a scan comes in
   WARM_AGAIN_MINUTES: "20"
