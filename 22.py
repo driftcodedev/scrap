@@ -74,7 +74,10 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES")
+           "LIGHT", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
+           "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
+           "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS")
 for _kv in os.environ.get("SET", "").split():
     _k, _, _v = _kv.partition("=")
     if _k in TUNABLE and re.fullmatch(r"[A-Za-z0-9.,:-]+", _v):
@@ -255,6 +258,25 @@ SECOND_LOOK_AFTER = env_num("SECOND_LOOK_AFTER", 60.0)
 # each time it's still cut off, up to SITE_REST_MAX_MINUTES); its links wait in line without using up a try.
 SITE_REST_MINUTES = env_num("SITE_REST_MINUTES", 15.0)
 SITE_REST_MAX_MINUTES = env_num("SITE_REST_MAX_MINUTES", 120.0)
+# What keeps a failing page from being tried over and over, and a browser from waiting without end (each is off at 0):
+TROUBLE_PER_MINUTE = env_num("TROUBLE_PER_MINUTE", 0)  # this many pages failing to open on this machine within a minute:
+TROUBLE_PAUSE_SECONDS = env_num("TROUBLE_PAUSE_SECONDS", 30.0)  # ...every browser here waits this long before the next
+WARM_OFF_MINUTES = env_num("WARM_OFF_MINUTES", 15.0)  # ...and no warm-up pages for this long
+WARM_AT_ONCE = max(1, env_num("WARM_AT_ONCE", 3))  # warm-up pages open at the same moment on this machine
+WARM_GAP_SECONDS = env_num("WARM_GAP_SECONDS", 0.0)  # at least this long between two warm-up pages' starts
+WARM_RETRY_MINUTES = env_num("WARM_RETRY_MINUTES", 10.0)  # a browser whose warm-up failed warms up again after this
+WARM_MAX_SECONDS = env_num("WARM_MAX_SECONDS", 60.0)  # a warm-up page is given up after this long
+LOOKUP_MAX_SECONDS = env_num("LOOKUP_MAX_SECONDS", 0.0)  # a link with no result after this long goes to another browser
+STORAGE_MAX_SECONDS = env_num("STORAGE_MAX_SECONDS", 0.0)  # longest wait for the extension's storage to answer
+PAGE_RETRY_SECONDS = env_num("PAGE_RETRY_SECONDS", SECOND_LOOK_AFTER)  # a page that didn't load is tried again after this
+START_GAP_SECONDS = env_num("START_GAP_SECONDS", 0.0)  # at least this long between two pages' starts on this machine
+PAGE_TIMEOUT_SECONDS = env_num("PAGE_TIMEOUT_SECONDS", 60.0)  # longest wait for a page to open
+PAGE_TRIES = max(1, env_num("PAGE_TRIES", 2))  # how often the browser tool itself tries a page that doesn't open
+PAGE_ERROR_TRIES = max(1, env_num("PAGE_ERROR_TRIES", 2))  # how often a link whose page doesn't load is tried in all
+LATER_TRIES = env_num("LATER_TRIES", 0)  # a link that ended blocked or in an error is tried again this many times
+LATER_SECONDS = env_num("LATER_SECONDS", 45.0)  # ...after this long (twice as long each time), while the run is open
+PROXY_REST_SECONDS = env_num("PROXY_REST_SECONDS", 1800.0)  # an address the proxy didn't let through rests this long
+END_GRACE_SECONDS = env_num("END_GRACE_SECONDS", 0.0)  # browsers still busy this long after nothing is left are stopped
 LIMIT_WORDS = ("exceeded our limits", "exceeded the limit", "too many requests", "too many searches",
                "rate limit exceeded", "you are being rate limited")
 SITE_WINDOW = 10
@@ -1642,6 +1664,8 @@ class Worker:
         self.proven = 0.0  # when a page last opened fine on this browser's address
         self.warmed = {}  # WARM: site -> when this browser last opened one of its pages
         self.warm_n = 0
+        self.warm_next, self.warm_bad = 0.0, 0  # no warm-up before this moment; warm-ups that failed in a row
+        self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
         self.ready = False  # the browser is open and the extension answers
         self.warm_page = False  # WARM: the page that's open was only opened to warm up (its read was saved long ago)
@@ -1677,7 +1701,7 @@ class Worker:
         self.proven, self.late = 0.0, None
         self.warmed.clear()
         options = dict(headless=HEADLESS, real_chrome=REAL_CHROME, solve_cloudflare=True, hide_canvas=True, block_webrtc=True,
-                       timeout=60000, retries=2, user_data_dir=self.profile,
+                       timeout=int(PAGE_TIMEOUT_SECONDS * 1000), retries=PAGE_TRIES, user_data_dir=self.profile,
                        extra_flags=[f"--disable-extensions-except={folder}", f"--load-extension={folder}"])
         if MATCH_TIMEZONE:
             tz, down = await self.ip_timezone()
@@ -1685,7 +1709,8 @@ class Worker:
                 if not down:
                     break
                 old = self.port
-                self.job.ports.give_back(old, blocked=True, rest=DEAD_PORT_REST_SECONDS)
+                self.job.trouble()
+                self.job.ports.give_back(old, blocked=True, rest=min(DEAD_PORT_REST_SECONDS, PROXY_REST_SECONDS))
                 self.port = await self.job.ports.take(self.job)
                 say(f"Browser {self.n}: port {old} isn't getting through - trying port {self.port}.")
                 tz, down = await self.ip_timezone()
@@ -1761,11 +1786,11 @@ class Worker:
     async def close(self):
         self.ready = False
         if self.browser is not None:
+            browser, self.browser, self.ext = self.browser, None, None
             try:
-                await self.browser.close()
-            except Exception:
-                pass
-            self.browser, self.ext = None, None
+                await asyncio.wait_for(browser.close(), 30)
+            except Exception:  # it wouldn't close: it's left behind, and the next one starts in a folder of its own
+                self.profile = os.path.join(WORK, f"browser-{self.n}-{int(time.time())}")
 
     async def ext_tab(self):
         """The tab used to read the extension's storage. If anything closed it, a new one is opened."""
@@ -1773,7 +1798,7 @@ class Worker:
             say(f"Browser {self.n}: the extension's tab was closed - opening it again.")
             self.ext = None
         if self.ext is None:
-            self.ext = await self.browser.context.new_page()
+            self.ext = await asyncio.wait_for(self.browser.context.new_page(), 30)
             await self.ext.goto(f"chrome-extension://{self.job.ext_id}/{self.job.ext_page}", timeout=20000)
         return self.ext
 
@@ -1781,7 +1806,8 @@ class Worker:
         for attempt in range(2):
             tab = await self.ext_tab()
             try:
-                return await tab.evaluate(js, arg, isolated_context=False)
+                call = tab.evaluate(js, arg, isolated_context=False)
+                return await (asyncio.wait_for(call, STORAGE_MAX_SECONDS) if STORAGE_MAX_SECONDS > 0 else call)
             except Exception:
                 if attempt or not tab.is_closed():
                     raise  # closed while we used it: open it once more
@@ -1913,6 +1939,7 @@ class Worker:
         async def action(page):
             await self.wait_for_read(page, box, patience, t, site_of(url))
 
+        await self.job.calm()
         await self.set_blocking(light)
         how = {"solve_cloudflare": False} if FAST_PAGE else {}  # (wait_for_read has the check passed when there is one)
         try:
@@ -1922,6 +1949,7 @@ class Worker:
             reads = await self.read_anyway()
             if reads:  # the page never finished, but the extension read it: that counts
                 return None, reads
+            self.job.trouble()
             raise
         if box.get("error"):  # couldn't check the extension's storage: the browser gets started again
             raise RuntimeError(box["error"])
@@ -1931,6 +1959,8 @@ class Worker:
             kind = None  # (the check was on the first answer only: it's passed, and the extension has read the page)
         if kind is None and not reads and says_limited(page):
             kind = "rate_limit"
+        if kind in BLOCK_KINDS:
+            self.job.trouble()
         return kind, reads
 
     async def lookup(self, row, url, patience=1):
@@ -1960,8 +1990,14 @@ class Worker:
                 kind, reads = "error", {}
                 if USE_PROXY and proxy_moves < 3 and not job.stop and any(f in str(e) for f in PROXY_FAILURES):
                     proxy_moves += 1  # the proxy address stopped getting through, not the site: use another one
+                    if HOP_FAST and proxy_moves == 1:  # (the proxy may just have had too many at once: once more)
+                        await asyncio.sleep(random.uniform(2, 4))
+                        continue
+                    if HOP_FAST and not job.ports.free_now():
+                        self.last_block = "proxy"  # no other address is free: another browser takes the link
+                        return "handoff", {}
                     old = self.port
-                    await self.open(new_ip=True, rest=DEAD_PORT_REST_SECONDS)
+                    await self.open(new_ip=True, rest=min(DEAD_PORT_REST_SECONDS, PROXY_REST_SECONDS))
                     say(f"Row {row}: the proxy address on port {old} isn't getting through - Browser {self.n} moved "
                         f"to port {self.port}.")
                     continue
@@ -1987,6 +2023,7 @@ class Worker:
                     t.update(taken=now, bytes=len(json.dumps(reads)))
                     job.steady_note(site, row, bool(t.get("changes")))
                     self.proven = self.warmed[site] = now
+                    self.bad_pages = 0
                     self.late = (now + LATE_WATCH_SECONDS, row, site) if LATE_WATCH_SECONDS > 0 else None
                     return None, reads
                 if light:
@@ -2053,7 +2090,9 @@ async def warm_up(worker):
     """WARM: opens one page this browser has read before on a site it has no recent visit of, so Cloudflare's check
     (and the site's own code) is behind it when a scan comes in. True if a page was opened."""
     job, now = worker.job, time.time()
-    if job.warming >= 3:  # (a few at a time, so most browsers stay free for a scan)
+    if job.warming >= WARM_AT_ONCE:  # (a few at a time, so most browsers stay free for a scan)
+        return False
+    if now < max(job.warm_off_until, worker.warm_next, job.warm_last + WARM_GAP_SECONDS):
         return False
     for site, links in job.warm_links.items():
         last = worker.warmed.get(site)
@@ -2064,26 +2103,34 @@ async def warm_up(worker):
         worker.warmed[site], worker.warm_n = now, worker.warm_n + 1  # (also if it fails: tried again later)
         job.warming += 1
         job.busy += 1
+        job.warm_last, fine = now, False
         try:
             light = LIGHT and not job.light_off and site in worker.passed
             worker.warm_page = True
-            kind, reads = await worker.visit(url, light, 0.4, {"settle": 0.3})
+            kind, reads = await asyncio.wait_for(worker.visit(url, light, 0.4, {"settle": 0.3}), WARM_MAX_SECONDS)
             if reads:
                 await worker.forget(reads)  # (read and saved before: not saved again)
             if kind is None:
                 worker.passed.add(site)
-                worker.proven = time.time()
+                worker.proven, fine = time.time(), True
             elif kind in BLOCK_KINDS and USE_PROXY and not job.stop:
                 say(f"Browser {worker.n}: the address on port {worker.port} is being turned away - it rests "
                     f"{PORT_COOLDOWN_SECONDS // 60} min.")
                 await worker.rest_address(PORT_COOLDOWN_SECONDS / 60)
         except Stop:
             raise
-        except Exception:
-            await worker.close()  # (started again when it's needed)
+        except Exception as e:
+            if not any(f in str(e) for f in PAGE_FAILURES + PROXY_FAILURES):
+                await worker.close()  # the browser itself may be in trouble: it's started again when it's needed
         finally:
             job.warming -= 1
             job.busy -= 1
+        if fine:
+            worker.warm_bad = 0
+        else:  # never again straight away: this browser's next warm-up is a good while off (longer each time)
+            worker.warm_bad += 1
+            worker.warm_next = time.time() + min(120.0, WARM_RETRY_MINUTES * 2 ** (worker.warm_bad - 1)) * 60
+            job.warm_failed()
         return True
     return False
 
@@ -2118,6 +2165,11 @@ class Job:
         self.workers = []
         self.busy = 0  # browsers with a page open right now
         self.warming = 0
+        self.fails, self.fail_total = [], 0  # when pages lately failed to open (see trouble())
+        self.calm_until = 0.0  # no browser opens a page before this moment
+        self.warm_off_until = time.time() + (random.uniform(0, 5) if PARTS > 1 else 0)  # no warm-up pages before this
+        self.warm_fails, self.warm_last = [], 0.0  # when warm-up pages failed; when the last one started
+        self.page_last = 0.0  # START_GAP_SECONDS: when the last page started
         self.list_len, self.list_changed = 0, 0.0  # the list's length, and when it last changed (any machine's links)
         self.steady, self.unsteady = {}, set()  # SETTLE_FAST: site -> reads in a row that never changed; sites that did
         self.warm_links = {}  # WARM: site -> links read before, the newest first
@@ -2137,6 +2189,8 @@ class Job:
         self.site_next = {}  # site -> earliest time its next page may be opened
         self.site_log = {}  # site -> its last SITE_WINDOW outcomes (True = read)
         self.second_looks = {}  # link -> earliest time for its second look
+        self.page_tries = {}  # link -> times its page didn't load and it went back in line for a quick try
+        self.later = {}  # LATER_TRIES: link -> rounds it has failed so far
         self.site_rest = {}  # site -> minutes of its last rest (doubles while it keeps limiting this address)
         self.site_rest_until = {}  # site -> time its rest ends
         self.queued = set()  # links already put in line this run
@@ -2148,6 +2202,40 @@ class Job:
             return not self.drill_done and not self.stop and time.time() < self.deadline
         return (WATCH_MINUTES > 0 and not self.stop and time.time() < self.deadline
                 and time.time() - max(self.last_busy, self.list_changed) < WATCH_MINUTES * 60)
+
+    def trouble(self):
+        """A page didn't open (or the site or the proxy turned it away). TROUBLE_PER_MINUTE of those within a minute:
+        every browser on this machine waits before its next page, and warm-ups stop for a while - so nothing that
+        fails is ever tried over and over."""
+        now = time.time()
+        self.fail_total += 1
+        self.fails = [t for t in self.fails if now - t < 60] + [now]
+        if TROUBLE_PER_MINUTE and len(self.fails) >= TROUBLE_PER_MINUTE and now >= self.calm_until:
+            self.calm_until = now + TROUBLE_PAUSE_SECONDS
+            self.warm_off_until = max(self.warm_off_until, now + WARM_OFF_MINUTES * 60)
+            say(f"{len(self.fails)} pages didn't open within a minute - every browser on this machine waits "
+                f"{TROUBLE_PAUSE_SECONDS:g} s before its next page, and warm-ups are off for {WARM_OFF_MINUTES:g} min.")
+
+    def warm_failed(self):
+        """A warm-up page didn't open. Three within five minutes: no more warm-ups on this machine for a while."""
+        now = time.time()
+        self.warm_fails = [t for t in self.warm_fails if now - t < 300] + [now]
+        if len(self.warm_fails) >= 3 and now >= self.warm_off_until:
+            self.warm_off_until = now + WARM_OFF_MINUTES * 60
+            say(f"3 warm-up pages didn't open - no more warm-ups on this machine for {WARM_OFF_MINUTES:g} min. Scans "
+                "are read as they come in.")
+
+    async def calm(self):
+        """Before a page is opened: waits while pages are failing (see trouble()), and keeps START_GAP_SECONDS between
+        two pages' starts on this machine."""
+        while not self.stop and time.time() < self.calm_until:
+            await asyncio.sleep(min(1.0, max(0.05, self.calm_until - time.time())))
+        if START_GAP_SECONDS > 0:
+            now = time.time()
+            at = max(now, self.page_last + START_GAP_SECONDS)
+            self.page_last = at
+            if at > now:
+                await asyncio.sleep(at - now)
 
     def kick(self):
         """Links came in (or went back in line): every browser waiting for work looks again now."""
@@ -2294,6 +2382,48 @@ def mark(job, row, link, status_text, count_try=True):
         r["tries"] += 1
 
 
+def where_is(task):
+    """Where a task is waiting right now, as function names and line numbers (nothing of what it's working on)."""
+    out, c, n = [], task.get_coro() if hasattr(task, "get_coro") else task, 0
+    while c is not None and n < 40:
+        n += 1
+        if isinstance(c, asyncio.Task):
+            c = c.get_coro()
+            continue
+        frame = getattr(c, "cr_frame", None) or getattr(c, "gi_frame", None) or getattr(c, "ag_frame", None)
+        code = getattr(c, "cr_code", None) or getattr(c, "gi_code", None) or getattr(c, "ag_code", None)
+        if frame is not None and code is not None:
+            out.append(f"{code.co_name}:{frame.f_lineno}")
+        c = getattr(c, "cr_await", None) or getattr(c, "gi_yieldfrom", None) or getattr(c, "ag_await", None)
+    return " > ".join(out if len(out) <= 9 else out[:3] + ["..."] + out[-5:]) or "an unknown place"
+
+
+async def limited_lookup(worker, row, url, patience):
+    """lookup(), given up after LOOKUP_MAX_SECONDS (half as long again for a second look): the browser is closed and
+    the link goes on to another one. The log says where the browser was waiting."""
+    if LOOKUP_MAX_SECONDS <= 0:
+        return await worker.lookup(row, url, patience=patience)
+    limit = LOOKUP_MAX_SECONDS * (1.5 if patience > 1 else 1)
+    task = asyncio.ensure_future(worker.lookup(row, url, patience=patience))
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # (so nothing is left unlooked-at)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if done:
+        return task.result()
+    where = where_is(task)
+    task.cancel()
+    await asyncio.wait({task}, timeout=10)
+    say(f"Row {row}: Browser {worker.n} had no result after {limit:g} s (it was waiting at {where}) - it's started "
+        "again.")
+    worker.job.trouble()
+    await worker.close()
+    worker.last_block = "stuck"
+    return "handoff", {}
+
+
 async def worker_loop(worker, job):
     opens = 0
     while not job.stop:
@@ -2340,7 +2470,7 @@ async def worker_loop(worker, job):
             job.taken += 1
         job.busy += 1
         try:
-            kind, reads = await worker.lookup(row, url, patience=2 if second else 1)
+            kind, reads = await limited_lookup(worker, row, url, 2 if second else 1)
         except Stop:
             raise
         except Exception as e:
@@ -2353,16 +2483,24 @@ async def worker_loop(worker, job):
         if kind == "handoff":  # HOP_FAST: blocked, and no other address is free for this browser to move to
             kind, port = worker.last_block, worker.port
             job.handoffs[url] = job.handoffs.get(url, 0) + 1
-            await worker.rest_address(PORT_COOLDOWN_SECONDS / 60)
+            rest = 0 if kind == "stuck" else PROXY_REST_SECONDS if kind == "proxy" else PORT_COOLDOWN_SECONDS
+            if rest:
+                await worker.rest_address(rest / 60)
             others = any(w is not worker and w.browser is not None for w in job.workers)
             if job.handoffs[url] < 3 and others and not job.stop:
                 if not second:
                     job.taken -= 1  # it's opened again by another browser and counted then
                 job.todo.insert(0, (row, url))  # back in line, no try used
                 job.kick()
-                say(f"Row {row}: blocked ({status_name(kind)}) on port {port} - that address rests "
-                    f"{PORT_COOLDOWN_SECONDS // 60} min and another browser takes the link.")
+                if kind == "stuck":
+                    say(f"Row {row}: another browser takes the link.")
+                else:
+                    say(f"Row {row}: " + ("the proxy didn't let it through" if kind == "proxy"
+                                          else f"blocked ({status_name(kind)})")
+                        + f" on port {port} - that address rests {rest / 60:g} min and another browser takes the link.")
                 continue
+            if kind in ("stuck", "proxy"):
+                kind = "error"
 
         if kind == "rate_limit" and not USE_PROXY:
             job.stats["limited"] += 1
@@ -2387,6 +2525,25 @@ async def worker_loop(worker, job):
         if kind in ("site_error", "page_error"):
             why = (f"the site answered with a server error ({worker.last_status})" if kind == "site_error"
                    else f"the page didn't load ({worker.last_problem})")
+            quick = (kind == "page_error" and PAGE_RETRY_SECONDS < SECOND_LOOK_AFTER
+                     and job.page_tries.get(url, 0) < PAGE_ERROR_TRIES - 1)
+            if quick:  # it didn't load (an empty answer, a dropped connection): another browser tries it in a moment
+                job.page_tries[url] = job.page_tries.get(url, 0) + 1
+                worker.bad_pages += 1
+                job.outcome(site_of(url), row, False)
+                job.tally("error")
+                job.second_looks[url] = time.time() + PAGE_RETRY_SECONDS
+                job.todo.insert(0, (row, url))
+                job.kick()
+                say(f"Row {row}: {why} - it gets another try in {PAGE_RETRY_SECONDS:g} s.")
+                if worker.bad_pages >= 2 and USE_PROXY:  # nothing loads on this address: it rests
+                    port, worker.bad_pages = worker.port, 0
+                    await worker.rest_address(PROXY_REST_SECONDS / 60)
+                    say(f"Browser {worker.n}: two pages in a row didn't load on port {port} - that address rests "
+                        f"{PROXY_REST_SECONDS / 60:g} min.")
+                else:
+                    await asyncio.sleep(PAGE_RETRY_SECONDS + random.uniform(1, 2))  # (another browser gets it first)
+                continue
             if not second and not DRILL:  # the site is busy: this link goes back in line, and the site's pages slow down
                 job.outcome(site_of(url), row, False)
                 job.tally("error")
@@ -2422,6 +2579,19 @@ async def worker_loop(worker, job):
         else:
             bucket = ("blocked" if kind in BLOCK_KINDS else "not found" if kind == "not_found"
                       else "no read" if kind == "no read" else "error")
+            if (bucket in ("blocked", "error") and LATER_TRIES and not DRILL and not job.stop and job.watching()
+                    and job.later.get(url, 0) < LATER_TRIES):
+                n = job.later[url] = job.later.get(url, 0) + 1
+                wait = LATER_SECONDS * 2 ** (n - 1)
+                job.page_tries.pop(url, None)
+                job.handoffs.pop(url, None)
+                job.second_looks[url] = time.time() + wait
+                job.todo.append((row, url))
+                job.clock.park(url)
+                job.tally(bucket)
+                say(f"Row {row}: {status_name(kind)} - it's tried again in {wait:g} s (round {n + 1} of {LATER_TRIES + 1}).")
+                await asyncio.sleep(random.uniform(*PAUSE_SECONDS))
+                continue
             job.stats[bucket] += 1
             job.tally(bucket)
             if bucket in ("no read", "error"):
@@ -2708,7 +2878,15 @@ async def note_ready(job):
     n = sum(1 for w in job.workers if w.ready)
     now = time.time()
     job.clock.mark(HOW["ready"], land=float(job.started), seen=born, taken=now, browser=n)
-    say(f"Ready: {n} of {len(job.workers)} browsers open, {now - job.started:.0f} s after the run started.")
+    room = ""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            mem = {line.split(":")[0]: int(line.split()[1]) for line in f if ":" in line}
+        room = (f" Memory in use: {(mem['MemTotal'] - mem['MemAvailable']) / 1048576:.1f} of "
+                f"{mem['MemTotal'] / 1048576:.1f} GB; {os.cpu_count()} processors.")
+    except Exception:
+        pass
+    say(f"Ready: {n} of {len(job.workers)} browsers open, {now - job.started:.0f} s after the run started.{room}")
 
 
 async def run_drill(job, mine):
@@ -2876,12 +3054,27 @@ async def open_links():
         say(f"Links added to the list during this run are opened too; it stays open {WATCH_MINUTES:g} min after the "
             "last one.")
     try:
-        waiting = set(tasks)
+        waiting, over = set(tasks), None
         while waiting:  # if one browser hits a problem, the others finish their link and stop too
-            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_EXCEPTION)
-            if any(t.exception() for t in done):
+            done, waiting = await asyncio.wait(waiting, timeout=5 if END_GRACE_SECONDS > 0 else None,
+                                               return_when=asyncio.FIRST_EXCEPTION)
+            if any(t.exception() for t in done if not t.cancelled()):
                 job.stop, job.why = True, job.why or "problem"
+            if END_GRACE_SECONDS > 0 and waiting:  # nothing is left to do, yet a browser doesn't come back: stop it
+                if job.stop or (not job.todo and not job.watching()):
+                    over = over or time.time()
+                else:
+                    over = None
+                if over and time.time() - over > END_GRACE_SECONDS:
+                    for t in waiting:
+                        say(f"A browser was still waiting {END_GRACE_SECONDS:g} s after everything was done (at "
+                            f"{where_is(t)}) - stopping it.")
+                        t.cancel()
+                    await asyncio.wait(waiting, timeout=15)
+                    break
         for t in tasks:
+            if not t.done() or t.cancelled():
+                continue
             e = t.exception()
             if isinstance(e, Stop):
                 job.problem = job.problem or str(e)
@@ -2893,7 +3086,7 @@ async def open_links():
             watcher.cancel()
         for task in extras:
             task.cancel()
-        for w in workers:  # take any last reads before the browsers close
+        async def last_look(w):  # take any last reads before the browsers close
             try:
                 if w.ext is not None and not w.warm_page:
                     last = await w.reads()
@@ -2902,6 +3095,9 @@ async def open_links():
             except Exception:
                 pass
             await w.close()
+
+        if workers:  # (all at once, and not for ever: a browser that doesn't answer is left behind)
+            await asyncio.wait([asyncio.ensure_future(last_look(w)) for w in workers], timeout=90)
         if job.saver.task is not None and not job.saver.task.done():  # let a background save finish
             try:
                 await asyncio.wait_for(asyncio.shield(job.saver.task), 300)
@@ -2951,6 +3147,11 @@ async def open_links():
                          and time.time() - max(job.last_busy, job.list_changed) < WATCH_MINUTES * 60)).lower()
         output(more=more, message=f"Opened links: {job.saver.saved} saved, {left} to go",
                **{f"more_{PART}": more, f"again_{PART}": again})
+    if os.environ.get("GITHUB_ACTIONS") and END_GRACE_SECONDS > 0:  # (should anything still keep the program open)
+        code = 1 if job.problem else 0
+        guard = threading.Timer(120, lambda: (sys.stdout.flush(), sys.stderr.flush(), os._exit(code)))
+        guard.daemon = True
+        guard.start()
     if job.problem:
         raise Stop(job.problem)
     return job

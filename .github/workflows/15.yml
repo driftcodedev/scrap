@@ -1,19 +1,50 @@
 # 15.yml (.github/workflows/15.yml) - opens the links you scan with Slab Show Scanner, straight after you scan them.
 #
 # Your server adds each scan to data/scans/scans.csv in card-data, then starts this workflow (the start signal in
-# scans.py). It fetches only that one file, opens the new links through your Decodo ISP plan in a browser with your
+# scans.py). It fetches only that one file, opens the new links through your Decodo ISP plan in browsers with your
 # extension loaded, and saves each read to the scans/ folder of your inbox repo as soon as it's read (links.csv reads
-# stay in certs/). Each read is also copied to scans/ in scan-results, whose history is kept at one entry with no
-# message, so that repo shows the reads and nothing else. Once the list is done, the run stays open 2 hours and checks
-# for new scans every 5 seconds. It also checks every 3 hours, in case a start signal was missed.
+# stay in certs/). Each read is copied to scans/ in scan-results at the same moment; that repo's history is kept at
+# one entry with no message, so it shows the reads and nothing else. Once the list is done, the run stays open 2 hours
+# and looks for new scans every few seconds. It also checks every 3 hours, in case a start signal was missed.
 #
-# It has ports 10001-10005 of the ISP plan to itself; the list run (17.yml) uses 10006-10050, so it never slows a scan.
+# TWO MACHINES, TWENTY BROWSERS EACH (since 2026-12-21): up to 40 pages open at once. The list is given out in blocks
+# of 20 rows - the first block to machine 1, the next to machine 2, and so on - so a table of scans usually sits on
+# one machine, which saves it without another machine saving at the same moment (two machines saving at once cost
+# 15 s and more in the first test). If a machine stops, the other takes over its share. Each machine has 25 of the
+# plan's addresses (machine 1: 10001, 10003, 10005...), so 5 are spare: a browser whose address fails moves to one.
+# (A third machine starts and stops at once; it's there so PARTS can be tried at 3 from the "Extra settings" box.)
+# The list run (17.yml) also works on 10006-10050.
 #
-# A link is opened once per show: progress is kept in this repo as 16.csv, scrambled - each link is a code that can't
-# be turned back into the link without SCAN_SCRAMBLE_KEY. When you clear scans.csv for a new show, the run sees the
-# list was started over and opens every scan in it again, including slabs read at earlier shows. (So don't delete
-# single rows during a show: that looks like a new show too, and the rest of the list gets read again.) The logs (and
-# the reports on the "Link opener reports" issue) only show row numbers and counts.
+# WHAT KEEPS IT FROM RUNNING AWAY (since 2026-12-21, after a warm-up page that failed was tried again and again):
+#  - a browser whose warm-up page fails doesn't warm up again for 10 minutes (then 20, 40...); three failed warm-ups
+#    on a machine within 5 minutes switch warm-ups off there for 15 minutes;
+#  - 8 pages failing to open on a machine within a minute: every browser there waits 30 s before its next page;
+#  - a link with no result after 75 s goes to another browser, and the log says where the first one was waiting;
+#  - a page that didn't load is tried again 4 s later by another browser (up to 4 browsers), and a link that still
+#    fails is tried again 45 s, 90 s, 3 min and 6 min later while the run is open;
+#  - a browser never keeps a link while it waits for an address; a run that has nothing left ends within 2 minutes.
+#
+# A link is opened once per show. Progress is kept in this repo, scrambled - each link is a code that can't be turned
+# back into the link without SCAN_SCRAMBLE_KEY: 16.csv is machine 1's, 16-2.csv machine 2's. When you
+# clear scans.csv for a new show, the run sees the list was started over and opens every scan in it again, including
+# slabs read at earlier shows. (So don't delete single rows during a show: that looks like a new show too, and the rest
+# of the list gets read again.)
+#
+# THE STOPWATCH: 20.csv gets one row of times per link (row number and seconds only): when it landed in scans.csv,
+# when this run noticed it, when a browser took it, when the page was open, when your extension's read appeared, and
+# when it was saved to the inbox repo and to scan-results. Each run's report sums it up.
+#
+# 21.txt holds a few links the browsers warm up with before a show (scrambled with SCAN_SCRAMBLE_KEY as well).
+#
+# "Run workflow" on the Actions tab has three boxes, all optional:
+#   - Speed test: a number, for example 14 or 50. The newest that-many links in scans.csv are read again, all given
+#     out at the same moment (5 minutes after the test starts, when the browsers are open and warmed
+#     up), and the report says how long the first and the last result took. Progress isn't touched; the reads are
+#     saved as usual.
+#   - Stay open: tick it before a show. The run starts its browsers and waits for scans even with nothing to read.
+#   - Extra settings: leave empty (for trying a setting in one run, like "SETTLE_FAST_SECONDS=2").
+#
+# The logs (and the reports on the "Link opener reports" issue) only show row numbers and counts.
 #
 # Secrets, in this repo: Settings > Secrets and variables > Actions > New repository secret
 #   CARD_READ_KEY       a GitHub key with Contents: Read on card-data and results-links (for scans.csv and the extension)
@@ -27,35 +58,85 @@ name: Scan opener
 
 on:
   workflow_dispatch: # the start signal from your server (and "Run workflow" on the Actions tab)
+    inputs:
+      drill:
+        description: "Speed test: how many of the newest scans to read again (like 14 or 50). Empty = a normal run."
+        required: false
+        default: ""
+      warm:
+        description: "Stay open and ready even with nothing to read (tick before a show)"
+        type: boolean
+        required: false
+        default: false
+      set:
+        description: "Extra settings (leave empty)"
+        required: false
+        default: ""
   schedule:
     - cron: "41 */3 * * *" # every 3 hours, in case a start signal was missed
 
 concurrency:
-  group: scan-opener
-  cancel-in-progress: false # a new signal waits for the run that's open (which picks up new scans by itself anyway)
+  # a new signal waits for the run that's open (which picks up new scans by itself anyway); a speed test has a line
+  # of its own, so it can run while the scan run is open
+  group: ${{ inputs.drill && 'scan-drill' || 'scan-opener' }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write # save 16.csv
-  actions: write # start the next run
+  contents: write # save the progress files and 20.csv
+  actions: write # start the next run; see which machines of this run have stopped
   issues: write # post the report
 
 env:
-  BROWSERS: "4" # browsers at once, each on its own address
+  PARTS: "2" # machines side by side (the list under "matrix" below names one more, which stops at once)
+  BROWSERS: "20" # browsers on each machine, each on its own address
+  BLOCK: "20" # the list is given out in blocks of this many rows, machine after machine
+  SPLIT: "row"
+  PORTS_SPLIT: "true" # each machine gets its own share of PROXY_PORTS
   LIMIT: "0" # no limit per run
   RUN_MINUTES: "300" # a run stops after this long (GitHub's limit is 6 hours); the next one carries on
-  KEEP_GOING: "true" # start the next run straight away if scans are left
-  WATCH_MINUTES: "120" # stay open this long after the last scan, checking for new ones
-  WATCH_EVERY: "5" # seconds between checks
+  KEEP_GOING: "true" # start the next run straight away if scans are left (or a show is still on)
+  WATCH_MINUTES: "120" # stay open this long after the last scan, looking for new ones
+  WATCH_EVERY: "4" # seconds between looks...
+  WATCH_HOT_EVERY: "1.5" # ...and for 15 minutes after a scan came in
+  WATCH_HOT_MINUTES: "15"
   RESTART_ON_CLEAR: "true" # scans.csv cleared for a new show: open every scan in it again
   FAST_SAVE: "true" # save each read as soon as it's read
+  SHARE_PARALLEL: "true" # ...to scan-results at the same moment as to the inbox
   BATCH: "1"
-  PAUSE_SECONDS: "1-3" # wait between pages, in seconds
+  PAUSE_SECONDS: "1-3" # a browser's wait between two pages, in seconds
   READ_WAIT_SECONDS: "25"
-  SETTLE_SECONDS: "5"
+  FAST_PAGE: "true" # don't wait 5 s on every page for a Cloudflare check that isn't there; watch for the read at once
+  POLL_SECONDS: "0.25"
+  SETTLE_SECONDS: "5" # a read counts as finished after this long without changing...
+  SETTLE_FAST_SECONDS: "1.5" # ...or this long, once the last SETTLE_AFTER reads all came in whole
+  SETTLE_AFTER: "10"
+  LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
+  WARM: "true" # browsers open when the run starts and pass Cloudflare's check before a scan comes in
+  WARM_AGAIN_MINUTES: "20"
+  HOP_FAST: "true" # a blocked link goes straight to another browser
+  TROUBLE_PER_MINUTE: "8" # this many pages failing to open on a machine within a minute...
+  TROUBLE_PAUSE_SECONDS: "30" # ...and every browser there waits this long before its next page
+  WARM_OFF_MINUTES: "15" # ...and warm-ups are off this long (also after 3 failed warm-ups within 5 minutes)
+  WARM_AT_ONCE: "4" # warm-up pages open at the same moment on a machine
+  WARM_GAP_SECONDS: "0.7"
+  WARM_RETRY_MINUTES: "10" # a browser whose warm-up failed warms up again after this long (twice as long each time)
+  WARM_MAX_SECONDS: "60"
+  LOOKUP_MAX_SECONDS: "75" # a link with no result after this long goes to another browser
+  STORAGE_MAX_SECONDS: "20"
+  PAGE_TIMEOUT_SECONDS: "30"
+  PAGE_TRIES: "1"
+  PAGE_RETRY_SECONDS: "4" # a page that didn't load is tried again after this long, by another browser...
+  PAGE_ERROR_TRIES: "4" # ...up to this many browsers in all
+  LATER_TRIES: "4" # a link that still failed is tried again this many times, 45 s, 90 s, 3 min and 6 min later
+  LATER_SECONDS: "45"
+  START_GAP_SECONDS: "0.15" # between two pages' starts on a machine (so 20 pages don't start in the same instant)
+  PROXY_REST_SECONDS: "120" # an address the proxy didn't let through rests this long
+  END_GRACE_SECONDS: "120" # a browser still busy this long after nothing is left is stopped
+  NO_READ_FAILS: "false" # a scan with nothing on its page (a misread barcode) doesn't count toward stopping the run
   LIGHT: "true" # skip pictures, fonts, video and trackers
   USE_PROXY: "true"
   PROXY_HOST: "isp.decodo.com" # Decodo's ISP plan: 50 fixed addresses, one per port
-  PROXY_PORTS: "10001-10005" # the scan run's 5; the list run (17.yml) has 10006-10050
+  PROXY_PORTS: "10001-10050"
   PROXY_USER: "spdtx2m9da"
   SCANS_REPO: "driftcodedev/card-data"
   SCANS_FILE: "data/scans/scans.csv" # the only file taken from card-data
@@ -69,17 +150,45 @@ env:
   LINK_COLUMN: "0"
   REPO_DIR: work
   STATUS_FILE: ${{ github.workspace }}/code/16.csv
+  STATUS_PER_PART: "true" # machine 1 keeps 16.csv, machine 2 16-2.csv
+  STATUS_PUSH_SECONDS: "60"
+  TIMING_FILE: "20.csv" # the stopwatch
+  WARM_FILE: "21.txt"
+  DRILL: ${{ inputs.drill }}
+  DRILL_WAIT_SECONDS: "300" # a speed test's links are given out this long after the test started
+  WARM_START: ${{ inputs.warm }}
+  SET: ${{ inputs.set }}
 
 jobs:
   open:
-    name: "Open new scans"
+    name: "Open new scans (machine ${{ matrix.part }})"
     runs-on: ubuntu-24.04
-    timeout-minutes: 340
+    timeout-minutes: ${{ inputs.drill && 20 || 340 }} # (a speed test is over in 10 minutes)
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      PART: ${{ matrix.part }}
+    outputs:
+      more_1: ${{ steps.open.outputs.more_1 }}
+      more_2: ${{ steps.open.outputs.more_2 }}
+      more_3: ${{ steps.open.outputs.more_3 }}
+      again_1: ${{ steps.open.outputs.again_1 }}
+      again_2: ${{ steps.open.outputs.again_2 }}
+      again_3: ${{ steps.open.outputs.again_3 }}
     steps:
       - name: Get the code and the progress
         uses: actions/checkout@v4
         with:
           path: code
+          filter: blob:none
+          sparse-checkout: |
+            /22.py
+            /16*.csv
+            /20.csv
+            /21.txt
+          sparse-checkout-cone-mode: false
       - name: Get scans.csv (only that file)
         uses: actions/checkout@v4
         with:
@@ -91,20 +200,33 @@ jobs:
           sparse-checkout: ${{ env.SCANS_FILE }}
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
+        id: py
         with:
           python-version: "3.12"
       - name: Plan
         id: plan
         env:
           LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$LINK_KEY" ]; then
             echo "The SCAN_SCRAMBLE_KEY secret isn't set, so progress can't be kept without the links showing. Add it and run again."
             exit 1
           fi
+          if [ -n "$DRILL" ] && ! echo "$DRILL" | grep -qE '^[1-9][0-9]{0,3}$'; then
+            echo "The speed test box takes a number like 14 or 50 (or nothing, for a normal run)."
+            exit 1
+          fi
+          # when the whole run started: the same moment on every machine (so a speed test starts on all at once)
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at 2> /dev/null || true)
+          if [ -n "$started" ] && s=$(date -d "$started" +%s 2> /dev/null); then
+            echo "RUN_STARTED=$s" >> "$GITHUB_ENV"
+          else
+            echo "RUN_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          fi
           mkdir -p work
           if [ -f "scans-src/$SCANS_FILE" ]; then cp "scans-src/$SCANS_FILE" work/scans.csv; fi
-          python code/11.py plan
+          python code/22.py plan
       - name: Get your extension (only its folder)
         if: steps.plan.outputs.work == 'true'
         uses: actions/checkout@v4
@@ -118,23 +240,40 @@ jobs:
       - name: Put the extension in place
         if: steps.plan.outputs.work == 'true'
         run: cp -r "ext-src/$EXTENSION_FOLDER" "work/$EXTENSION_FOLDER"
-      - name: Keep the browser between runs
+      - name: Keep the browser and its tools between runs
         if: steps.plan.outputs.work == 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/ms-playwright
             ~/.cache/pip
-          key: scan-browser-${{ runner.os }}-scrapling-0.5-v1
+            ~/scan-kit
+          key: scan-kit-${{ runner.os }}-py${{ steps.py.outputs.python-version }}-scrapling-0.5-v1
+          restore-keys: |
+            scan-browser-${{ runner.os }}-scrapling-0.5-v1
       - name: Install Scrapling and the browser
         id: install
         if: steps.plan.outputs.work == 'true'
         run: |
           set -o pipefail
           {
-            python -m pip install -q "scrapling[fetchers]==0.5"
-            python -m patchright install --with-deps chromium > /dev/null
+            kit="$HOME/scan-kit"
+            # Scrapling and its tools, kept from the last run when they still work (otherwise installed fresh)
+            if ! "$kit/bin/python" -c "import scrapling, patchright" 2> /dev/null; then
+              rm -rf "$kit"
+              python -m venv "$kit"
+              "$kit/bin/python" -m pip install -q "scrapling[fetchers]==0.5"
+            fi
+            # the browser: nothing is downloaded when the right one is there already
+            "$kit/bin/python" -m patchright install chromium > /dev/null
+            chrome=$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/ 2> /dev/null | sort -V | tail -n 1 || true)
+            chrome=$(find "${chrome:-/nowhere}" -maxdepth 2 -type f -name chrome 2> /dev/null | head -n 1 || true)
+            # the system pieces it needs are on GitHub's machines already; only if one is missing, the full install
+            if [ -z "$chrome" ] || ldd "$chrome" 2> /dev/null | grep -q "not found"; then
+              "$kit/bin/python" -m patchright install --with-deps chromium > /dev/null
+            fi
             command -v xvfb-run > /dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb)
+            echo "PY=$kit/bin/python" >> "$GITHUB_ENV"
           } 2>&1 | tee "$RUNNER_TEMP/install.log"
       - name: Open the scans
         id: open
@@ -146,68 +285,115 @@ jobs:
           KEY_WHERE: "the CARD_INBOX_KEY secret in scrap"
           SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }}
           SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
-          # how the run checks for new scans while it's open: the latest scans.csv, that file only
+          GH_TOKEN: ${{ github.token }}
+          # the quick look: has scans.csv changed at all?
+          LIST_TIP: git -C scans-src ls-remote -q origin refs/heads/main
+          # if it has: the latest scans.csv, that file only
           REFRESH_LINKS: >-
             git -C scans-src fetch -q --depth 1 origin main &&
             git -C scans-src reset -q --hard FETCH_HEAD &&
             cp "scans-src/$SCANS_FILE" work/scans.csv
+          # when that version was saved (for the stopwatch)
+          LIST_TIME: git -C scans-src log -1 --format=%ct
+          # which machines of this run have stopped (the others then take their share)
+          PART_CHECK: >-
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=50"
+            --jq '.jobs[] | select(.status == "completed") | .name'
         run: |
           set -o pipefail
-          xvfb-run -a -s "-screen 0 1920x1080x24" python code/11.py open 2>&1 | tee "$RUNNER_TEMP/opener.log"
-      - name: Save progress (scrambled)
+          xvfb-run -a -s "-screen 0 1920x1080x24" "$PY" code/22.py open 2>&1 | tee "$RUNNER_TEMP/opener.log"
+      - name: Save progress (scrambled), to be sure
         id: save
         if: always() && steps.plan.outputs.work == 'true'
-        working-directory: code
         env:
-          MESSAGE: ${{ steps.open.outputs.message }}
+          LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
+        run: python code/22.py save
+      - name: Keep the end of the log for the report
+        if: always() && (steps.plan.outputs.work == 'true' || failure())
+        env:
+          STEPS: "plan: ${{ steps.plan.outcome }}, install: ${{ steps.install.outcome }}, open: ${{ steps.open.outcome }}, save progress: ${{ steps.save.outcome }}"
+          INSTALL: ${{ steps.install.outcome }}
         run: |
-          if [ ! -f 16.csv ]; then echo "Nothing to save."; exit 0; fi
-          if grep -qiE "https?://|www\." 16.csv; then
-            echo "16.csv has links in it, so it isn't saved (SCAN_SCRAMBLE_KEY must be set)."
-            exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add 16.csv
-          if git diff --cached --quiet; then echo "Nothing new to save."; exit 0; fi
-          git commit -q -m "16.csv: ${MESSAGE:-scan progress}"
-          for i in 1 2 3 4 5; do
-            if git pull -q --rebase && git push -q; then echo "Progress saved."; exit 0; fi
-            git rebase --abort 2> /dev/null || true
-            sleep $((i * 10))
-          done
-          echo "Couldn't save 16.csv."
-          exit 1
+          {
+            echo "**Machine $PART** - $STEPS"
+            if [ -s "$RUNNER_TEMP/opener.log" ]; then
+              echo '```'; grep -v "WARNING" "$RUNNER_TEMP/opener.log" | tail -n 14; echo '```'
+            fi
+            if [ "$INSTALL" = "failure" ] && [ -s "$RUNNER_TEMP/install.log" ]; then
+              echo "Install log (last 15 lines):"; echo '```'; tail -n 15 "$RUNNER_TEMP/install.log"; echo '```'
+            fi
+          } > "$RUNNER_TEMP/scan-log-$PART.txt"
+      - name: Hand it to the report
+        if: always() && (steps.plan.outputs.work == 'true' || failure())
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-log-${{ matrix.part }}
+          path: ${{ runner.temp }}/scan-log-${{ matrix.part }}.txt
+          retention-days: 2
+          if-no-files-found: ignore
+
+  report:
+    name: "Report"
+    needs: open
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
       - name: Start the next run
-        if: steps.open.outputs.more == 'true' && env.KEEP_GOING == 'true'
+        if: env.KEEP_GOING == 'true' && inputs.drill == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          MORE: "${{ needs.open.outputs.more_1 }} ${{ needs.open.outputs.more_2 }} ${{ needs.open.outputs.more_3 }}"
+          AGAIN: "${{ needs.open.outputs.again_1 }} ${{ needs.open.outputs.again_2 }} ${{ needs.open.outputs.again_3 }}"
         run: |
-          gh workflow run 15.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
-          echo "Scans are left, so the next run is queued."
+          case " $AGAIN " in *" true "*)
+            gh workflow run 15.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f warm=true
+            echo "The run reached its time limit in the middle of a show, so the next one is queued and stays open."
+            exit 0;;
+          esac
+          case " $MORE " in *" true "*)
+            gh workflow run 15.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+            echo "Scans are left, so the next run is queued.";;
+          esac
+      - name: Get the machines' logs
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: scan-log-*
+          path: logs
+          merge-multiple: true
+      - name: Get the stopwatch
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          path: code
+          filter: blob:none
+          sparse-checkout: |
+            /22.py
+            /20.csv
+          sparse-checkout-cone-mode: false
       - name: Report
-        if: always() && (steps.plan.outputs.work == 'true' || failure())
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ job.status }}
-          STEPS: "plan: ${{ steps.plan.outcome }}, install: ${{ steps.install.outcome }}, open: ${{ steps.open.outcome }}, save progress: ${{ steps.save.outcome }}"
+          RESULT: ${{ needs.open.result }}
+          REPO_DIR: code
         run: |
+          if ! ls logs/scan-log-*.txt > /dev/null 2>&1; then
+            echo "Nothing was opened in this run, so there's nothing to report."
+            exit 0
+          fi
           report="$RUNNER_TEMP/report.md"
           {
-            echo "### Scan run $GITHUB_RUN_NUMBER: $RESULT ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-            echo "Steps - $STEPS"
-            if [ -s "$RUNNER_TEMP/opener.log" ]; then
-              echo; echo "Log (last 40 lines; row numbers and counts only):"; echo '```'
-              grep -v "WARNING" "$RUNNER_TEMP/opener.log" | tail -n 40; echo '```'
-            fi
-            if [ "${{ steps.install.outcome }}" = "failure" ] && [ -s "$RUNNER_TEMP/install.log" ]; then
-              echo; echo "Install log (last 20 lines):"; echo '```'; tail -n 20 "$RUNNER_TEMP/install.log"; echo '```'
-            fi
+            if [ -n "$DRILL" ]; then what="Speed test with $DRILL links (run $GITHUB_RUN_NUMBER)"; else what="Scan run $GITHUB_RUN_NUMBER"; fi
+            echo "### $what: $RESULT ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+            watch=$(python3 code/22.py timing 2> /dev/null || true)
+            if [ -n "$watch" ]; then echo; echo "$watch"; fi
+            echo; echo "The end of each machine's log (row numbers and counts only):"
+            for f in $(ls logs/scan-log-*.txt | sort -V); do echo; cat "$f"; done
           } > "$report"
           title="Link opener reports"
-          # (by listing the open issues, not GitHub's search, which can lag behind - after the account rename it
-          # found nothing and each report opened a new issue; the oldest one with this title is used)
+          # (by listing the open issues, not GitHub's search, which can lag behind; the oldest one with this title)
           issue=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title \
             --jq ".[] | select(.title == \"$title\") | .number" | sort -n | head -n 1)
           if [ -z "$issue" ]; then
