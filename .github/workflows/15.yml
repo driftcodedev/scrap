@@ -115,8 +115,11 @@ env:
   SETTLE_FAST_SECONDS: "1.5" # ...or this long, once the last SETTLE_AFTER reads all came in whole
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
-  UNFINISHED_MAX_SECONDS: "16" # a read that still holds a piece its site's pages were seen to take away again
-                               # is waited for this long at most, so only the finished read is saved
+  KEEP_FULL: "true"        # a page that drops a piece of its read again (its picture links, when a picture
+                           # didn't load): the fuller read is the one saved, the emptier one never is
+  PICTURE_STANDIN: "true"  # a skipped picture is answered with a one-dot picture instead of an error, so the
+                           # page keeps its picture links; nothing is downloaded all the same
+  UNFINISHED_MAX_SECONDS: "0" # (off: reads are not held back)
   WARM: "true" # browsers open when the run starts and pass Cloudflare's check before a scan comes in
   WARM_AGAIN_MINUTES: "20"
   RENEW_PASS: "true" # a browser with nothing to do gets Cloudflare's pass anew when its own is as old as passes last

@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -196,6 +196,9 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+KEEP_FULL = env_bool("KEEP_FULL", False)  # a page drops a piece of its read again: the fuller read is the one saved
+PICTURE_STANDIN = env_bool("PICTURE_STANDIN", False)  # a skipped picture gets a one-dot picture, not an error
+ONE_DOT = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"  # (a 1 x 1 see-through GIF)
 UNFINISHED_RELOAD_SECONDS = env_num("UNFINISHED_RELOAD_SECONDS", 0.0)  # still unfinished then: load the page again
 UNFINISHED_GIVE_UP = max(1, int(env_num("UNFINISHED_GIVE_UP", 12)))  # this many reads in a row kept the piece: it stays
 RENEW_PASS = env_bool("RENEW_PASS", False)
@@ -2105,6 +2108,14 @@ class Worker:
 
         async def skip(ev):
             try:
+                if PICTURE_STANDIN and ev.get("resourceType") == "Image":
+                    # (a page that drops its picture links when a picture fails to load keeps them this way, and
+                    # nothing is downloaded all the same)
+                    await cdp.send("Fetch.fulfillRequest", {
+                        "requestId": ev["requestId"], "responseCode": 200, "body": ONE_DOT,
+                        "responseHeaders": [{"name": "Content-Type", "value": "image/gif"},
+                                            {"name": "Access-Control-Allow-Origin", "value": "*"}]})
+                    return
                 await cdp.send("Fetch.failRequest", {"requestId": ev["requestId"], "errorReason": "BlockedByClient"})
             except Exception:
                 pass
@@ -2221,6 +2232,7 @@ class Worker:
             start, last, since, changes = time.time(), None, None, 0
             look, hold, prev = start + 1.0, False, None
             held_from, again, kept = None, False, None  # (the wait for a finished read; the page loaded a second time)
+            full = None  # KEEP_FULL: the read as it was before the page dropped a piece of it again
             while True:
                 if FAST_PAGE and last is None and (wall or look <= time.time() <= opened + 7):
                     look = time.time() + 1.0
@@ -2258,20 +2270,26 @@ class Worker:
                     if last is None:
                         t["first"] = held_from = now
                     elif self.job.learn_gone(site, prev, found):
-                        done = True  # only the awaited piece went: that's the page finishing, not a read that changed
+                        done = True  # only such a piece went: not a read that changed
+                        if KEEP_FULL and full is None:
+                            full = prev
                     else:
                         changes += 1
+                        full = None
                     last, t["last"], prev = sig, now, found
                     if not done or since is None:
                         since = now  # (a read that only finished is taken as soon as the rest has been still long enough)
-                    hold = (UNFINISHED_MAX_SECONDS > 0 and not t.get("warm")
+                    hold = (UNFINISHED_MAX_SECONDS > 0 and not KEEP_FULL and not t.get("warm")
                             and self.job.unfinished(site, found))
                 if not found and now - start > READ_WAIT_SECONDS * patience:
                     break
                 if found and now - start > READ_WAIT_SECONDS + 30:
                     break
                 await asyncio.sleep(POLL_SECONDS)
-            if found and UNFINISHED_MAX_SECONDS > 0 and site in self.job.volatile and not t.get("warm"):
+            if found and full is not None:
+                found = full  # (the fuller read, as the extension wrote it a moment earlier)
+            if (found and UNFINISHED_MAX_SECONDS > 0 and not KEEP_FULL and site in self.job.volatile
+                    and not t.get("warm")):
                 still = self.job.unfinished(site, found)
                 if again:
                     t["again"] = 2 if still else 1
@@ -2573,8 +2591,15 @@ async def late_update(worker):
     except Exception:
         return True
     if found:
+        gone = job.learn_gone(site, worker.last_reads, found, row)
+        if gone and KEEP_FULL:  # (the page only dropped a piece again: the fuller read stays the one on file)
+            if row not in job.kept_full:
+                job.kept_full.add(row)
+                say(f"Row {row}: the page dropped a piece of its read again after the read was saved - the fuller "
+                    "read stays the one on file.")
+            return True
         job.saver.add(found, "")
-        if not job.learn_gone(site, worker.last_reads, found, row):
+        if not gone:
             job.steady_note(site, row, True, late=True)
         job.clock.mark(HOW["late"], row=row, taken=time.time(), browser=worker.n, bytes=len(json.dumps(found)))
         try:
@@ -2716,6 +2741,7 @@ class Job:
         self.volatile = {}  # site -> names of pieces the page takes away again once it has finished loading
         self.vol_stuck = {}  # (site, name) -> reads in a row that still held the piece when their wait was over
         self.vol_dropped = {}  # site -> pieces this run stopped waiting for (they stayed three reads in a row)
+        self.kept_full = set()  # rows whose later, emptier read was left out
         self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
         self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
@@ -2791,14 +2817,16 @@ class Job:
         ones the page takes away once it has finished loading: reads from this site are then waited for until they
         are gone. True if `new` differs from `old` in nothing else."""
         gone = went_away(old, new)
-        if not gone or UNFINISHED_MAX_SECONDS <= 0:
+        if not gone or not (UNFINISHED_MAX_SECONDS > 0 or KEEP_FULL):
             return False
         known = self.volatile.setdefault(site, set())
         if not gone <= known:
             known.update(gone)
-            say(f"{'Row ' + str(row) + ': the' if row else 'The'} page took a piece of its read away again after it "
-                f"had finished loading. Reads from site {self.site_no(site)} are now waited for until that piece is "
-                f"gone ({UNFINISHED_MAX_SECONDS:g} s at most), so only the finished read is saved.")
+            say(f"{'Row ' + str(row) + ': the' if row else 'The'} page dropped a piece of its read again a little after "
+                f"showing it (site {self.site_no(site)}). "
+                + ("The fuller read is the one that's kept." if KEEP_FULL else
+                   f"Reads from that site are now waited for until that piece is gone ({UNFINISHED_MAX_SECONDS:g} s at "
+                   "most)."))
         a, d, f, e, c, _ = read_diff(old, new)
         return not (a or f or c)
 
@@ -3692,7 +3720,7 @@ async def open_links():
     if UNFINISHED_MAX_SECONDS > 0:
         job.volatile = {s: set(v) for s, v in VOLATILE_MEMO.items()}
         job.vol_saved = {s: sorted(v) for s, v in job.volatile.items() if v}
-        if job.vol_saved and UNFINISHED_MAX_SECONDS > 0:
+        if job.vol_saved and UNFINISHED_MAX_SECONDS > 0 and not KEEP_FULL:
             say(f"Known from earlier runs: {len(job.vol_saved)} site{'s' if len(job.vol_saved) != 1 else ''} whose pages "
                 "show a piece of the read for a moment and take it away again - those reads are waited for until it "
                 f"is gone ({UNFINISHED_MAX_SECONDS:.0f} s at most).")
