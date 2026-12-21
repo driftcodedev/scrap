@@ -11,7 +11,8 @@
 # browsers well (pages took 15 to 70 s to open instead of 2 to 6); two machines saving at the same moment get in each
 # other's way (15 s and more); and the cert sites drop connections when too many pages come at once. So one machine
 # reads a table of up to 12 scans all at once and saves it with nobody in its way; a bigger table goes 12 at a time.
-# It has all 50 addresses of the plan: a browser whose address fails moves straight to a spare one.
+# It has 25 of the plan's 50 addresses (a speed test uses the other 25): a browser whose address fails moves
+# straight to a spare one.
 # (A second machine starts and stops at once; it's there so PARTS can be tried at 2 from the "Extra settings" box.)
 # The list run (17.yml) also works on 10006-10050.
 #
@@ -144,7 +145,8 @@ env:
   LIGHT: "true" # skip pictures, fonts, video and trackers
   USE_PROXY: "true"
   PROXY_HOST: "isp.decodo.com" # Decodo's ISP plan: 50 fixed addresses, one per port
-  PROXY_PORTS: "10001-10050"
+  # (a speed test uses the second half of the addresses, so it never shares one with a run that's open for scans)
+  PROXY_PORTS: ${{ inputs.drill && '10026-10050' || '10001-10025' }}
   PROXY_USER: "spdtx2m9da"
   SCANS_REPO: "driftcodedev/card-data"
   SCANS_FILE: "data/scans/scans.csv" # the only file taken from card-data

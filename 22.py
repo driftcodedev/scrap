@@ -1545,7 +1545,9 @@ JS_NAV = ("() => { const n = performance.getEntriesByType('navigation')[0]; "
           "return n ? [performance.timeOrigin, n.responseStart, n.responseEnd, n.domInteractive, n.connectStart, "
           "n.connectEnd, n.requestStart, String(n.nextHopProtocol || '').slice(0, 12)] : null; }")
 TIMING_KEEP = 6000  # rows kept in TIMING_FILE
-HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7}
+HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7, "pass": 8}
+# (a "pass" row: browser = the site's number, pass = how old a pass was when the check had come back, changes = how
+# old one was that still worked, busy = pages opened so far to get a new pass)
 
 
 def fnum(r, k):
@@ -2645,6 +2647,8 @@ class Job:
                 del self.pass_gone[site]  # it lasts longer than it looked: one browser at a time finds out again
         elif age > ok and (gone is None or age < gone - 20):  # (a check on a younger pass than one that worked: a
             self.pass_gone[site] = age  # one-off, not the pass's age)
+            self.clock.mark(HOW["pass"], taken=time.time(), browser=self.site_no(site), changes=round(ok), busy=self.renewed,
+                            **{"pass": round(age)})
             say(f"Cloudflare's pass for site {self.site_no(site)} had run out in a browser after {age / 60:.1f} min "
                 f"(it still worked at {ok / 60:.1f} min)"
                 + (" - a browser with nothing to do now gets a new one when its pass is that old." if RENEW_PASS else "."))
@@ -2815,8 +2819,13 @@ async def limited_lookup(worker, row, url, patience):
     limit = LOOKUP_MAX_SECONDS * (1.5 if patience > 1 else 1)
     task = asyncio.ensure_future(worker.lookup(row, url, patience=patience))
     task.add_done_callback(lambda t: t.cancelled() or t.exception())  # (so nothing is left unlooked-at)
+    spent, done = 0.0, set()
     try:
-        done, _ = await asyncio.wait({task}, timeout=limit)
+        while not done and spent < limit:  # (in slices, to leave out the time of a pause after failing pages)
+            began = time.time()
+            done, _ = await asyncio.wait({task}, timeout=min(1.0, limit - spent))
+            if time.time() >= worker.job.calm_until:
+                spent += time.time() - began
     except asyncio.CancelledError:
         task.cancel()
         raise
