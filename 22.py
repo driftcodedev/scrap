@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_LOOK", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -196,7 +196,18 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+LANE_LINKS_URL = os.environ.get("LANE_LINKS_URL", "").strip()  # address 1: new links (GET)
+LANE_READS_URL = os.environ.get("LANE_READS_URL", "").strip()  # address 2: a finished read (POST)
+LANE_HEADER = os.environ.get("LANE_HEADER", "").strip()
+LANE_SECRET = os.environ.get("LANE_SECRET", "").strip()
+LANE_WAIT = int(env_num("LANE_WAIT_SECONDS", 25))  # how long address 1 may hold a request open
+LANE_RETRY_SECONDS = env_num("LANE_RETRY_SECONDS", 300.0)  # off: one single try this often
+LANE = {"off_until": 0.0, "state": "", "links": 0, "posted": 0, "lost": 0}
+LANE_KEYS = set()  # links that came over the lane and aren't in the list yet (their records stay out of the files)
+LANE_SEEN = set()  # every link that came over the lane in this show (the list's copy of it is never opened again)
 ATTACH = env_bool("ATTACH", False)  # extra keys from the page itself go into the read's file (new keys only)
+ATTACH_DATA = env_bool("ATTACH_DATA", False)  # the page's own data answer for its cert goes in as the key "data"
+ATTACH_MAX_BYTES = int(env_num("ATTACH_MAX_BYTES", 20000))  # a bigger answer is left out (and its size logged once)
 ATTACH_LOOK = env_bool("ATTACH_LOOK", False)  # logs what a warm-up page is made of (sizes and counts, never content)
 EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
 JS_SPEC = r"""() => {
@@ -567,6 +578,8 @@ def status_text(status):
     w = csv.DictWriter(out, STATUS_COLS, lineterminator="\r\n")
     w.writeheader()
     for r in sorted(status.values(), key=lambda r: (r["row"], r["link"])):
+        if r["link"] in LANE_KEYS:
+            continue  # (not in the list yet: a record of it would look like a cleared list to the next run)
         w.writerow({k: r.get(k, "") for k in STATUS_COLS})
     return out.getvalue()
 
@@ -687,7 +700,8 @@ def list_restarted(links, status):
     for row, link in links:
         k = key_of(link)
         where[k] = max(where.get(k, 0), row)
-    return any(k not in where or (r.get("row") or 0) != where[k] for k, r in status.items())
+    return any((k not in where and k not in LANE_KEYS) or (k in where and (r.get("row") or 0) != where[k])
+               for k, r in status.items())
 
 
 def start_over(status):
@@ -1407,6 +1421,8 @@ class Saver:
         if f:
             if self.clock is not None:
                 self.clock.named(f[0], set(self.links.get(key, ())) | {link})
+            if LANE["state"] == "on" and lane_set():
+                threading.Thread(target=lane_post, args=f, daemon=True).start()  # (first of all, and never waited for)
             self.share.add([f])
 
     async def flush(self, force=False):
@@ -1619,7 +1635,7 @@ def list_time():
 # ---------- the stopwatch ----------
 TIMING_COLS = ["run", "part", "drill", "batch", "row", "cold", "land", "seen", "start", "page", "first", "last", "taken",
                "inbox", "share", "changes", "bytes", "browser", "busy", "fresh", "check", "tries", "how",
-               "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto", "again"]
+               "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto", "again", "lane"]
 # c0 / c1: the connection to the site is started / ready; rq: the request for the page goes out; proto: how the
 # browser talked to the site (h2 ...). When c0 = c1 an open connection was used again.
 # pass: how old (seconds) the browser's pass from Cloudflare for the site was when it took the link (blank: none yet).
@@ -1833,7 +1849,7 @@ class Clock:
         self.parked.discard(link)
         d.setdefault("start", time.time())
         for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load",
-                  "pass", "c0", "c1", "rq", "proto", "again"):
+                  "pass", "c0", "c1", "rq", "proto", "again", "lane"):
             d.pop(k, None)  # (an earlier try's)
         d.update(browser=worker.n, busy=self.job.busy)
         return d
@@ -2066,6 +2082,7 @@ class Worker:
         self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
         self.nav_go = 0.0  # when the last page was asked for
+        self.answers = []  # ATTACH_DATA: the JSON answers the page on view got from its own site
         self.pass_at = {}  # site -> when this browser last got Cloudflare's pass there (took the check)
         self.renewed = {}  # site -> when this browser last opened a page there to get a new pass
         self.last_reads = {}  # the read taken last (a later update is compared with it, in numbers)
@@ -2129,6 +2146,8 @@ class Worker:
         ctx = self.browser.context
         if COUNT_BYTES:
             ctx.on("requestfinished", self.job.count_bytes)
+        if ATTACH_DATA or ATTACH_LOOK:
+            ctx.on("response", self.keep_answer)
         self.cdp, self.blocking = [], False
         for p in ctx.pages:
             await self.attach(p)
@@ -2267,6 +2286,28 @@ class Worker:
             self.solving = False
         return True
 
+    def keep_answer(self, response):
+        """ATTACH_DATA: notes the JSON answers a page asks its own site for while it loads (at most 12 a page)."""
+        try:
+            rq = response.request
+            if rq.resource_type not in ("xhr", "fetch") or len(self.answers) >= 12:
+                return
+            if "json" not in (response.headers.get("content-type") or "").lower():
+                return
+            two = lambda u: ".".join((urlparse(u).hostname or "").split(".")[-2:])
+            if two(response.url) and two(response.url) == two(rq.frame.url):
+                asyncio.ensure_future(self.take_answer(response, self.answers))
+        except Exception:
+            pass
+
+    async def take_answer(self, response, into):
+        try:
+            body = await response.body()
+            if body and len(body) <= 200000:
+                into.append(body.decode("utf-8", "replace"))
+        except Exception:
+            pass
+
     async def wait_for_read(self, page, box, patience=1, t=None, site=""):
         """Runs once the page is open: waits until the extension has read the page and stopped changing. With
         FAST_PAGE it also looks out for Cloudflare's check here (straight away, and each second while there's no read
@@ -2360,10 +2401,34 @@ class Worker:
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, spec=str(spec))
                     if len(EXTRAS) > 5000:
                         EXTRAS.pop(next(iter(EXTRAS)))
+            if found and ATTACH_DATA and not t.get("warm"):
+                for key, rec in found.items():
+                    cert = str(rec.get("cert") or "")
+                    picks = [a for a in self.answers if len(cert) >= 6 and cert in a]
+                    size = sum(len(a) for a in picks)
+                    if (EXTRAS.get(key) or {}).get("spec"):
+                        continue  # (a page with a spec link: its reads get that, not this)
+                    if picks and size <= ATTACH_MAX_BYTES:
+                        parsed = []
+                        for a in picks:
+                            try:
+                                parsed.append(json.loads(a))
+                            except ValueError:
+                                parsed.append(a)
+                        EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=parsed[0] if len(parsed) == 1 else parsed)
+                    elif picks and site not in self.job.too_big:
+                        self.job.too_big.add(site)
+                        say(f"Site {self.job.site_no(site)}: the page's data answer is {size:,} characters - over the "
+                            f"{ATTACH_MAX_BYTES:,} allowed, so it is left out of the reads.")
             if ATTACH_LOOK and t.get("warm") and site not in self.job.looked:
                 self.job.looked.add(site)
                 try:
                     await asyncio.sleep(3)
+                    certs = [str(r.get("cert") or "") for r in (found or {}).values()]
+                    say(f"Site {self.job.site_no(site)}: JSON answers the page got from its own site: "
+                        + str([[len(a), "names the cert" if any(len(c) >= 6 and c in a for c in certs) else "-",
+                                len(re.findall(r"(?<![0-9])[0-9]{5,9}(?![0-9])", a))] for a in self.answers])
+                        + " (size, names the cert?, other 5-9 digit numbers in it).")
                     m = await asyncio.wait_for(page.evaluate(JS_LOOK), 3)
                     say(f"What a site {self.job.site_no(site)} page is made of: {m['page']:,} characters; it asked for "
                         f"{m['asked']} answers while loading, {len(m['own'])} of them from its own site "
@@ -2470,6 +2535,7 @@ class Worker:
 
     async def visit(self, url, light, patience=1, t=None):
         box, over = {}, asyncio.Event()
+        self.answers = []  # (a new page: its own answers only)
 
         async def action(page):
             try:
@@ -2813,6 +2879,7 @@ class Job:
         self.vol_dropped = {}  # site -> pieces this run stopped waiting for (they stayed three reads in a row)
         self.kept_full = set()  # rows whose later, emptier read was left out
         self.looked = set()  # ATTACH_LOOK: sites whose page make-up is in the log
+        self.too_big = set()  # ATTACH_DATA: sites whose data answer is over the size allowed
         self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
         self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
@@ -3353,6 +3420,10 @@ def report(job, final=False):
             if v:
                 took.append(f"{name} {sum(v) / len(v):.1f} s a save ({len(v)} saves, longest {max(v):.1f} s"
                             + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
+        if lane_set():
+            say(f"Direct lane: links that came in over it: {LANE['links']}; reads posted to it: {LANE['posted']}"
+                + (f", {LANE['lost']} posts didn't go through" if LANE["lost"] else "")
+                + f". Its state at the end: {LANE['state'] or 'never reached'}.")
         again = SAVE_AGAIN["inbox"] + SAVE_AGAIN["share"]
         say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}."
             + (f" Sent a second time because someone else had saved in between: {SAVE_AGAIN['inbox']} to the inbox "
@@ -3417,6 +3488,12 @@ def take_in(job, links, land=0):
     the older ones still waiting) and the browsers are told at once. land: when the list's latest version was saved.
     Returns the new links."""
     restarted = False
+    if LANE_KEYS:  # links that came over the lane first and are in the list now: from here on they are ordinary rows
+        where = {key_of(u): r for r, u in links}
+        for k in [k for k in LANE_KEYS if k in where]:
+            LANE_KEYS.discard(k)
+            if k in job.status:
+                job.status[k]["row"] = where[k]
     if RESTART_ON_CLEAR and job.status and list_restarted(links, job.status):
         start_over(job.status)  # (the same records the saver keeps up to date)
         restarted = True
@@ -3428,8 +3505,12 @@ def take_in(job, links, land=0):
     if restarted or len(links) != job.list_len:  # (whichever machine the new links are for: all stay open as long)
         job.list_len, job.list_changed = len(links), time.time()
         job.note_warm(links)
+    if restarted:
+        LANE_KEYS.clear()
+        LANE_SEEN.clear()
     new = [(r, u) for r, u in links
-           if u not in job.queued and in_my_part(u, r) and not is_done(job.status.get(key_of(u)))]
+           if u not in job.queued and in_my_part(u, r) and not is_done(job.status.get(key_of(u)))
+           and key_of(u) not in LANE_SEEN]
     if new:
         job.queued.update(u for _, u in new)
         if NEWEST_FIRST:
@@ -3443,6 +3524,126 @@ def take_in(job, links, land=0):
         say(f"{len(new)} new link{'s' if len(new) != 1 else ''} in the list - opening "
             f"{'them' if len(new) != 1 else 'it'} now.")
     return new
+
+
+def lane_set():
+    safe = lambda u: u.startswith("https://") or u.startswith("http://127.0.0.1:")  # (HTTPS only; this machine itself for tests)
+    return bool(LANE_HEADER and LANE_SECRET and safe(LANE_LINKS_URL) and safe(LANE_READS_URL)) and not DRILL and PART == 1
+
+
+def lane_call(url, data=None, name="", timeout=6.0):
+    """One request to the app's side. Returns (status, body); status 0 = no answer. Never raises, and nothing about
+    the address or the secret is ever logged."""
+    import urllib.error
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+        req.add_header(LANE_HEADER, LANE_SECRET)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+            req.add_header("X-Filename", name)
+        class Stay(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None  # (a redirect is a failure: the secret never follows one to another address)
+
+        with urllib.request.build_opener(Stay).open(req, timeout=timeout) as r:
+            return r.status, r.read(2000000)
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except Exception:
+        return 0, b""
+
+
+def lane_state(status):
+    """Notes how a request went: 200 = the lane is on; anything else turns it off for LANE_RETRY_SECONDS."""
+    if status == 200:
+        if LANE["state"] != "on":
+            LANE["state"] = "on"
+            say("The direct lane is on: new links come straight from the app's side and each read is posted to it "
+                "the moment it is in. GitHub goes on as before.")
+        return
+    LANE["off_until"] = time.time() + LANE_RETRY_SECONDS
+    why = {0: "no answer", 401: "it refused the secret", 404: "not there (yet)", 429: "it said too many requests"}.get(
+        status, f"it answered {status}")
+    if LANE["state"] != why:
+        LANE["state"] = why
+        say(f"The direct lane is off ({why}) - GitHub alone for now; one single try every "
+            f"{LANE_RETRY_SECONDS:.0f} s finds out when it is back.")
+
+
+def lane_post(name, data):
+    """Posts one finished read (the file's name and bytes) to the app's side. One try; the GitHub save follows anyway."""
+    if time.time() < LANE["off_until"] or len(data) > 250000:
+        return
+    status, _ = lane_call(LANE_READS_URL, data, name, 4.0)
+    if status == 200:
+        LANE["posted"] += 1
+    else:
+        LANE["lost"] += 1
+        lane_state(status)
+
+
+def take_lane(job, urls):
+    """Links that came over the lane: those not known yet go in line at once. They reach the list a few seconds later
+    and are recognised there (the same link is never opened twice)."""
+    new = []
+    for u in urls:
+        if u in job.queued or is_done(job.status.get(key_of(u))) or not in_my_part(u, 0):
+            continue
+        LANE_KEYS.add(key_of(u))
+        LANE_SEEN.add(key_of(u))
+        new.append((job.list_len + len(LANE_KEYS), u))  # (the row it will most likely get in the list)
+    if new:
+        job.queued.update(u for _, u in new)
+        if NEWEST_FIRST:
+            job.todo[:0] = new[::-1]
+        else:
+            job.todo.extend(new)
+        job.last_busy = job.list_changed = time.time()
+        job.clock.seen(new, time.time())
+        for _, u in new:
+            if u in job.clock.t:
+                job.clock.t[u]["lane"] = 1
+        job.kick()
+        job.saver.freshen()
+        say(f"{len(new)} new link{'s' if len(new) != 1 else ''} over the direct lane - opening "
+            f"{'them' if len(new) != 1 else 'it'} now.")
+    return new
+
+
+async def watch_lane(job):
+    """The direct lane's reader: one request at a time, held open up to LANE_WAIT seconds by the app's side, never
+    more than one a second. A failure turns the lane off; then one single request every LANE_RETRY_SECONDS."""
+    sep = "&" if "?" in LANE_LINKS_URL else "?"
+    while not job.stop:
+        if time.time() < LANE["off_until"]:
+            await asyncio.sleep(2)
+            continue
+        began = time.time()
+        wait = LANE_WAIT if LANE["state"] == "on" else 0  # (the first request, and one after a failure, isn't held)
+        status, body = await asyncio.to_thread(lane_call, f"{LANE_LINKS_URL}{sep}wait={wait}", None, "", wait + 6.0)
+        links = None
+        if status == 200:
+            try:
+                links = json.loads(body.decode("utf-8")).get("links")
+            except Exception:
+                links = None
+        if not isinstance(links, list):
+            lane_state(status if status != 200 else -1)
+            continue
+        lane_state(200)
+        urls = [cell_link(u) for u in links if isinstance(u, str)][:500]
+        known = lambda u: ((urlparse(u).hostname or "").lower() in HIDDEN_HOSTS)
+        urls = [u for u in urls if u and known(u)]  # (a site the list never had is left to the list itself)
+        if urls and not job.stop:
+            LANE["links"] += len(urls)
+            try:
+                take_lane(job, urls)
+            except Exception as e:
+                say(f"Couldn't take in the links from the direct lane ({type(e).__name__}); they come through the list.")
+        rest = 1.0 - (time.time() - began)
+        if rest > 0:
+            await asyncio.sleep(rest)
 
 
 async def watch_list(job):
@@ -3813,6 +4014,13 @@ async def open_links():
     sharer = asyncio.create_task(keep_sharing_status(job)) if SHARED_STATUS else None
     extras = [asyncio.create_task(keep_house(job))] if (STATUS_PER_PART or TIMING_FILE) else []
     extras.append(asyncio.create_task(lag_watch(job)))
+    if lane_set() and WATCH_MINUTES > 0:
+        extras.append(asyncio.create_task(watch_lane(job)))
+    elif WATCH_MINUTES > 0 and not DRILL and PART == 1:
+        gone = [n for n, v in (("LANE_LINKS_URL", LANE_LINKS_URL), ("LANE_READS_URL", LANE_READS_URL),
+                               ("LANE_HEADER", LANE_HEADER), ("LANE_SECRET", LANE_SECRET)) if not v]
+        say("The direct lane isn't set up" + (f" (these secrets aren't there: {', '.join(gone)})" if gone else
+            " (both addresses have to start with https://)") + " - GitHub alone.")
     if BROWSER_NICE > 0:
         extras.append(asyncio.create_task(keep_browsers_calm(job)))
     if PART_CHECK and PARTS > 1 and not DRILL:

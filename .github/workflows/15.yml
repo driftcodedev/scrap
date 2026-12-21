@@ -117,6 +117,8 @@ env:
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
   ATTACH: "true"           # a read's file also gets the number from the page's spec link, as the new key "spec"
   ATTACH_LOOK: "true"      # the log says what a warm-up page is made of (sizes and counts only)
+  ATTACH_DATA: "true"  # the page's own data answer for its cert goes into the read as the key "data"
+  ATTACH_MAX_BYTES: "20000"  # a bigger answer is left out, and the log says how big it was
   SHARE_FIRST: "true"      # a read goes to scan-results' queue the moment it is in (not behind the inbox save)
   KEEP_FULL: "true"        # a page that drops a piece of its read again (its picture links, when a picture
                            # didn't load): the fuller read is the one saved, the emptier one never is
@@ -302,6 +304,12 @@ jobs:
           CARD_INBOX_KEY: ${{ secrets.CARD_INBOX_KEY }}
           KEY_WHERE: "the CARD_INBOX_KEY secret in scrap"
           SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }}
+          # The direct lane to the app's side: off until all four secrets exist and the addresses answer.
+          # Only this step gets them; the program never writes them (or the addresses) into the log.
+          LANE_LINKS_URL: ${{ secrets.LANE_LINKS_URL }}
+          LANE_READS_URL: ${{ secrets.LANE_READS_URL }}
+          LANE_HEADER: ${{ secrets.LANE_HEADER }}
+          LANE_SECRET: ${{ secrets.LANE_SECRET }}
           SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
           GH_TOKEN: ${{ github.token }}
           # the quick look: has scans.csv changed at all?
