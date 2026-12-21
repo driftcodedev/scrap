@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "UNFINISHED_GIVE_UP", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -109,6 +109,7 @@ BATCH = env_num("BATCH", 100 if os.environ.get("GITHUB_ACTIONS") else 25)
 READ_WAIT_SECONDS = env_num("READ_WAIT_SECONDS", 25)  # longest wait for the extension's first read
 SETTLE_SECONDS = env_num("SETTLE_SECONDS", 5)  # a read counts as finished after this long without changing
 LOAD_WAIT_SECONDS = env_num("LOAD_WAIT_SECONDS", 10)  # longest wait for a page's last pieces once its HTML is in
+BROWSER_NICE = int(env_num("BROWSER_NICE", 0))  # 1-19: the browsers run at this lower priority (0: as usual)
 COUNT_BYTES = env_bool("COUNT_BYTES", True)  # adds up each page's data by type (one more question per request)
 LIGHT = env_bool("LIGHT", True)  # skip pictures, fonts, video and trackers (after each IP's first page)
 HEADLESS = env_bool("HEADLESS", False)  # 12.yml runs a hidden screen, so a "visible" browser works there
@@ -1606,6 +1607,47 @@ def timing_text(old, rows):
     w.writerow(TIMING_COLS)
     w.writerows(kept[-TIMING_KEEP:])
     return out.getvalue()
+
+
+def calm_browsers():
+    """BROWSER_NICE: lowers the priority of every browser process (and each of its threads) that isn't there yet.
+    Returns how many threads it changed. New pages' processes start from an already lowered one."""
+    if BROWSER_NICE <= 0 or not os.path.isdir("/proc"):
+        return 0
+    changed, me = 0, os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                name = f.read().strip().lower()
+            if not (name.startswith("chrom") or name.startswith("headless_shell")):
+                continue
+            for tid in os.listdir(f"/proc/{pid}/task"):
+                try:
+                    if os.getpriority(os.PRIO_PROCESS, int(tid)) < BROWSER_NICE:
+                        os.setpriority(os.PRIO_PROCESS, int(tid), BROWSER_NICE)
+                        changed += 1
+                except (OSError, ValueError):
+                    pass
+        except OSError:
+            pass
+    return changed
+
+
+async def keep_browsers_calm(job):
+    total, told = 0, False
+    while not job.stop:
+        try:
+            total += await asyncio.to_thread(calm_browsers)
+        except Exception:
+            pass
+        if total and not told:
+            told = True
+            say(f"The browsers run at a lower priority than this program and its saves (BROWSER_NICE={BROWSER_NICE}).")
+        await asyncio.sleep(3 if time.time() - job.started < 180 else 10)
 
 
 LAG = []  # one entry a second: (time, this program's processor seconds so far, worst hold-up, hold-ups added up, looks)
@@ -3646,6 +3688,8 @@ async def open_links():
     sharer = asyncio.create_task(keep_sharing_status(job)) if SHARED_STATUS else None
     extras = [asyncio.create_task(keep_house(job))] if (STATUS_PER_PART or TIMING_FILE) else []
     extras.append(asyncio.create_task(lag_watch(job)))
+    if BROWSER_NICE > 0:
+        extras.append(asyncio.create_task(keep_browsers_calm(job)))
     if PART_CHECK and PARTS > 1 and not DRILL:
         extras.append(asyncio.create_task(watch_parts(job)))
     if WARM:
