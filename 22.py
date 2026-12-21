@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -196,6 +196,7 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+UNFINISHED_RELOAD_SECONDS = env_num("UNFINISHED_RELOAD_SECONDS", 0.0)  # still unfinished then: load the page again
 UNFINISHED_GIVE_UP = max(1, int(env_num("UNFINISHED_GIVE_UP", 12)))  # this many reads in a row kept the piece: it stays
 RENEW_PASS = env_bool("RENEW_PASS", False)
 RENEW_MINUTES = env_num("RENEW_MINUTES", 150.0)
@@ -1566,7 +1567,7 @@ def list_time():
 # ---------- the stopwatch ----------
 TIMING_COLS = ["run", "part", "drill", "batch", "row", "cold", "land", "seen", "start", "page", "first", "last", "taken",
                "inbox", "share", "changes", "bytes", "browser", "busy", "fresh", "check", "tries", "how",
-               "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto"]
+               "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto", "again"]
 # c0 / c1: the connection to the site is started / ready; rq: the request for the page goes out; proto: how the
 # browser talked to the site (h2 ...). When c0 = c1 an open connection was used again.
 # pass: how old (seconds) the browser's pass from Cloudflare for the site was when it took the link (blank: none yet).
@@ -1780,7 +1781,7 @@ class Clock:
         self.parked.discard(link)
         d.setdefault("start", time.time())
         for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load",
-                  "pass", "c0", "c1", "rq", "proto"):
+                  "pass", "c0", "c1", "rq", "proto", "again"):
             d.pop(k, None)  # (an earlier try's)
         d.update(browser=worker.n, busy=self.job.busy)
         return d
@@ -2219,6 +2220,7 @@ class Worker:
             settle = t.get("settle") or self.job.settle_for(site)
             start, last, since, changes = time.time(), None, None, 0
             look, hold, prev = start + 1.0, False, None
+            held_from, again, kept = None, False, None  # (the wait for a finished read; the page loaded a second time)
             while True:
                 if FAST_PAGE and last is None and (wall or look <= time.time() <= opened + 7):
                     look = time.time() + 1.0
@@ -2231,13 +2233,30 @@ class Worker:
                 found = await self.reads()
                 sig = json.dumps(found, sort_keys=True)
                 now = time.time()
+                if again and not found:  # (loading again emptied the extension's read: the one from before stands)
+                    if now - held_from >= UNFINISHED_MAX_SECONDS:
+                        found = kept
+                        break
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
                 if found and sig == last:
-                    if now - since >= settle and not (hold and now - t["first"] < UNFINISHED_MAX_SECONDS):
+                    if (hold and not again and UNFINISHED_RELOAD_SECONDS > 0
+                            and now - held_from >= UNFINISHED_RELOAD_SECONDS):
+                        again, kept, t["again"] = True, found, 2
+                        say(f"Row {t.get('row', '?')}: the page still hadn't finished {now - held_from:.0f} s after its "
+                            "read first showed - loading it again.")
+                        try:
+                            await page.reload(wait_until="commit", timeout=15000)
+                        except Exception:
+                            pass
+                        held_from = time.time()
+                        continue
+                    if now - since >= settle and not (hold and now - held_from < UNFINISHED_MAX_SECONDS):
                         break
                 elif found:
                     done = False
                     if last is None:
-                        t["first"] = now
+                        t["first"] = held_from = now
                     elif self.job.learn_gone(site, prev, found):
                         done = True  # only the awaited piece went: that's the page finishing, not a read that changed
                     else:
@@ -2253,6 +2272,13 @@ class Worker:
                     break
                 await asyncio.sleep(POLL_SECONDS)
             if found and UNFINISHED_MAX_SECONDS > 0 and site in self.job.volatile and not t.get("warm"):
+                still = self.job.unfinished(site, found)
+                if again:
+                    t["again"] = 2 if still else 1
+                    say(f"Row {t.get('row', '?')}: " + ("still not finished after loading it again - saved as it is."
+                                                       if still else "finished after loading it again."))
+                elif still:
+                    t["again"] = 3  # (waited the full time, never finished, not loaded again)
                 self.job.waited_out(site, found)
             if found and self.nav_go:
                 t["go"] = self.nav_go
