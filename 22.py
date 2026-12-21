@@ -1753,7 +1753,7 @@ JS_NAV = ("() => { const n = performance.getEntriesByType('navigation')[0]; "
           "return n ? [performance.timeOrigin, n.responseStart, n.responseEnd, n.domInteractive, n.connectStart, "
           "n.connectEnd, n.requestStart, String(n.nextHopProtocol || '').slice(0, 12)] : null; }")
 TIMING_KEEP = 6000  # rows kept in TIMING_FILE
-HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7, "pass": 8}
+HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7, "pass": 8, "lane": 9}
 # (a "pass" row: browser = the site's number, pass = how old a pass was when the check had come back, changes = how
 # old one was that still worked, busy = pages opened so far to get a new pass)
 
@@ -1957,7 +1957,7 @@ class Clock:
         self.parked.discard(link)
         d.setdefault("start", time.time())
         for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load",
-                  "pass", "c0", "c1", "rq", "proto", "again", "lane"):
+                  "pass", "c0", "c1", "rq", "proto", "again"):
             d.pop(k, None)  # (an earlier try's)
         d.update(browser=worker.n, busy=self.job.busy)
         return d
@@ -3707,11 +3707,20 @@ def lane_call(url, data=None, name="", timeout=6.0):
         return 0, b""
 
 
+def lane_mark(code):
+    try:
+        if LANE.get("clock") is not None:
+            LANE["clock"].mark(HOW["lane"], taken=time.time(), lane=code)
+    except Exception:
+        pass
+
+
 def lane_state(status):
     """Notes how a request went: 200 = the lane is on; anything else turns it off for LANE_RETRY_SECONDS."""
     if status == 200:
         if LANE["state"] != "on":
             LANE["state"] = "on"
+            lane_mark(1)
             say("The direct lane is on: new links come straight from the app's side and each read is posted to it "
                 "the moment it is in. GitHub goes on as before.")
         return
@@ -3720,6 +3729,7 @@ def lane_state(status):
         status, f"it answered {status}")
     if LANE["state"] != why:
         LANE["state"] = why
+        lane_mark(status if status > 2 else 2)
         say(f"The direct lane is off ({why}) - GitHub alone for now; one single try "
             + (f"in {LANE_BUSY_SECONDS:.0f} s." if status == 429 else
                f"every {LANE_RETRY_SECONDS:.0f} s finds out when it is back."))
@@ -3774,7 +3784,7 @@ def take_lane(job, urls):
             continue
         LANE_KEYS.add(key_of(u))
         LANE_SEEN.add(key_of(u))
-        new.append((job.list_len + len(LANE_KEYS), u))  # (the row it will most likely get in the list)
+        new.append((job.list_len + 1 + len(LANE_KEYS), u))  # (the row it will most likely get, under the heading)
     if new:
         job.queued.update(u for _, u in new)
         if NEWEST_FIRST:
@@ -3797,6 +3807,7 @@ async def watch_lane(job):
     """The direct lane's reader: one request at a time, held open up to LANE_WAIT seconds by the app's side, never
     more than one a second. A failure turns the lane off; then one single request every LANE_RETRY_SECONDS."""
     sep = "&" if "?" in LANE_LINKS_URL else "?"
+    LANE["clock"] = job.clock
     while not job.stop:
         if time.time() < LANE["off_until"]:
             await asyncio.sleep(2)
