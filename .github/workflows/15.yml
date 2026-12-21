@@ -139,6 +139,7 @@ env:
   LATER_TRIES: "4" # a link that still failed is tried again this many times, 45 s, 90 s, 3 min and 6 min later
   LATER_SECONDS: "45"
   START_GAP_SECONDS: "0.1"  # between two pages' starts (so 12 pages don't start in the same instant)
+  COUNT_BYTES: "false"      # no adding up of each page's data by type (it costs one more question per request)
   PROXY_REST_SECONDS: "120" # an address the proxy didn't let through rests this long
   END_GRACE_SECONDS: "120" # a browser still busy this long after nothing is left is stopped
   RESPONSE_MAX_SECONDS: "5" # once a read is in, it doesn't wait for the browser tool's own summary of the page

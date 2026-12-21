@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -109,6 +109,7 @@ BATCH = env_num("BATCH", 100 if os.environ.get("GITHUB_ACTIONS") else 25)
 READ_WAIT_SECONDS = env_num("READ_WAIT_SECONDS", 25)  # longest wait for the extension's first read
 SETTLE_SECONDS = env_num("SETTLE_SECONDS", 5)  # a read counts as finished after this long without changing
 LOAD_WAIT_SECONDS = env_num("LOAD_WAIT_SECONDS", 10)  # longest wait for a page's last pieces once its HTML is in
+COUNT_BYTES = env_bool("COUNT_BYTES", True)  # adds up each page's data by type (one more question per request)
 LIGHT = env_bool("LIGHT", True)  # skip pictures, fonts, video and trackers (after each IP's first page)
 HEADLESS = env_bool("HEADLESS", False)  # 12.yml runs a hidden screen, so a "visible" browser works there
 MATCH_TIMEZONE = env_bool("MATCH_TIMEZONE", True)  # browser clock = the proxy IP's time zone
@@ -812,6 +813,20 @@ def push_reads(files):
 
 # ---------- TREE_SAVE: a save that doesn't go through the whole list of files ----------
 SAVE_TOOK = {"inbox": [], "inbox send": [], "share": [], "share send": []}  # seconds per save, for the run's last lines
+SAVE_AGAIN = {"inbox": 0, "share": 0}  # sends turned down because someone else had saved in between
+OTHERS = {}  # repo -> when someone else was last seen saving there
+OTHERS_SECONDS = env_num("OTHERS_SECONDS", 120.0)
+
+
+def others_write(name):
+    """True while someone else saves to that repo too: then the latest entry is fetched before a save is sent
+    (a short look) instead of finding out by having the save turned down (a whole send lost)."""
+    return PARTS > 1 or time.time() - OTHERS.get(name, 0) < OTHERS_SECONDS
+
+
+def others_seen(name):
+    OTHERS[name] = time.time()
+    SAVE_AGAIN[name] += 1
 TREE_LOCK = threading.Lock()
 
 
@@ -942,6 +957,8 @@ def push_reads_light(files):
             branch, base = inbox_light_open()
             blobs = store_blobs(INBOX_LIGHT, files)
             message = f"{len(files)} read{'s' if len(files) != 1 else ''} from the link opener"
+            if others_write("inbox") and inbox_light_fetch(branch):
+                branch, base = inbox_light_open()
             for attempt in range(8):
                 tree, old = tree_with(INBOX_LIGHT, base, INBOX_FOLDER, blobs, INBOX_MEMO)
                 if tree == old:
@@ -959,6 +976,7 @@ def push_reads_light(files):
                 if any(w in out.lower() for w in AUTH_WORDS):
                     raise Stop(f"GitHub turned down {KEY_WHERE}: it's wrong, expired, or can't write to {INBOX_REPO}.")
                 # someone else saved in between: take their latest and build on that
+                others_seen("inbox")
                 if not inbox_light_fetch(branch):
                     raise RuntimeError("couldn't catch up with the others' saves")
                 branch, base = inbox_light_open()
@@ -1107,6 +1125,13 @@ def share_open():
 SHARE_MEMO = {}
 
 
+def share_catch_up():
+    """Takes the share repo's latest entry from GitHub."""
+    rc, out = share_git(["fetch", "-q", "--depth", "1", "origin", f"+{SHARE_REF}:{SHARE_TIP}"])
+    if rc != 0 and "couldn't find remote ref" in out.lower():
+        share_git(["update-ref", "-d", SHARE_TIP])  # emptied: start it again
+
+
 def share_entry(base, entries, blobs=None):
     """One new entry: base's files plus `entries` (index lines), with nothing before it. None if nothing changes.
     With TREE_SAVE (and blobs, the same files as [(id, name)]) only SHARE_FOLDER's list is built again."""
@@ -1164,6 +1189,8 @@ def share_save(files):
         entries = "".join(f"100644 {b}\t{SHARE_FOLDER}/{name}\n" for b, (name, _) in zip(blobs, files))
         light = [(b, name) for b, (name, _) in zip(blobs, files)] if one_folder(SHARE_FOLDER) else None
         for attempt in range(8):
+            if attempt == 0 and others_write("share"):
+                share_catch_up()
             base = share_open()
             try:
                 new = share_entry(base, entries, light)
@@ -1185,9 +1212,8 @@ def share_save(files):
                 SAVE_TOOK["share send"].append(time.time() - sent)
                 return
             # it changed on GitHub since (or this copy is behind): take the latest and build on that
-            rc2, out2 = share_git(["fetch", "-q", "--depth", "1", "origin", f"+{SHARE_REF}:{SHARE_TIP}"])
-            if rc2 != 0 and "couldn't find remote ref" in out2.lower():
-                share_git(["update-ref", "-d", SHARE_TIP])  # emptied: start it again
+            others_seen("share")
+            share_catch_up()
             time.sleep((random.uniform(0.05, 0.4) if SHARE_PARALLEL else random.uniform(0.5, 2)) + attempt / 2)
         raise RuntimeError(out.strip()[:150] or "the save didn't go through")
 
@@ -1581,6 +1607,34 @@ def timing_text(old, rows):
     return out.getvalue()
 
 
+LAG = []  # one entry a second: (time, this program's processor seconds so far, worst hold-up, hold-ups added up, looks)
+
+
+async def lag_watch(job):
+    """Measures how late this program's own clockwork runs (it handles every browser's messages on one thread)."""
+    cur = [time.time(), 0.0, 0.0, 0]
+    while not job.stop:
+        t = time.monotonic()
+        await asyncio.sleep(0.1)
+        late = max(0.0, time.monotonic() - t - 0.1)
+        cur[1], cur[2], cur[3] = max(cur[1], late), cur[2] + late, cur[3] + 1
+        if time.time() - cur[0] >= 1:
+            LAG.append((time.time(), time.process_time(), cur[1], cur[2], cur[3]))
+            del LAG[:-900]
+            cur = [time.time(), 0.0, 0.0, 0]
+
+
+def busy_note(since):
+    rows = [r for r in LAG if r[0] >= since - 1]
+    if len(rows) < 3:
+        return ""
+    wall, cpu = rows[-1][0] - rows[0][0], rows[-1][1] - rows[0][1]
+    looks = max(1, sum(r[4] for r in rows[1:]))
+    return (f" This program itself used {100 * cpu / max(wall, 0.1):.0f}% of one processor meanwhile and ran "
+            f"{1000 * sum(r[3] for r in rows[1:]) / looks:.0f} ms late on average, {max(r[2] for r in rows[1:]):.1f} s "
+            "at worst.")
+
+
 def stopwatch_line(rows, who=""):
     """What the stopwatch says about one batch of links, in words. rows: TIMING_COLS as numbers or text."""
     reads = [r for r in rows if to_int(r.get("how")) == 1 and fnum(r, "taken")]
@@ -1751,7 +1805,8 @@ class Clock:
     def tell(self, batch):
         box = self.batches.pop(batch, None)
         if box and any(r["how"] == 1 for r in box[1]):
-            say(stopwatch_line(box[1], f" (machine {PART})" if PARTS > 1 else ""))
+            since = min((float(r["seen"]) for r in box[1] if r.get("seen")), default=0.0)
+            say(stopwatch_line(box[1], f" (machine {PART})" if PARTS > 1 else "") + busy_note(since))
 
     def tidy(self):
         """A batch that has been open a long time (a link waiting for its second look, say) is summed up as far as it
@@ -1976,7 +2031,8 @@ class Worker:
         self.browser = AsyncStealthySession(**options)
         await self.browser.start()
         ctx = self.browser.context
-        ctx.on("requestfinished", self.job.count_bytes)
+        if COUNT_BYTES:
+            ctx.on("requestfinished", self.job.count_bytes)
         self.cdp, self.blocking = [], False
         for p in ctx.pages:
             await self.attach(p)
@@ -3123,7 +3179,10 @@ def report(job, final=False):
             if v:
                 took.append(f"{name} {sum(v) / len(v):.1f} s a save ({len(v)} saves, longest {max(v):.1f} s"
                             + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
-        say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}.")
+        again = SAVE_AGAIN["inbox"] + SAVE_AGAIN["share"]
+        say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}."
+            + (f" Sent a second time because someone else had saved in between: {SAVE_AGAIN['inbox']} to the inbox "
+               f"repo, {SAVE_AGAIN['share']} to {share_name()}." if again else ""))
     if final and job.renewed:
         known = ", ".join(f"site {job.site_no(s)}: still good at {job.pass_ok.get(s, 0) / 60:.1f} min"
                           + (f", run out at {job.pass_gone[s] / 60:.1f} min" if s in job.pass_gone else "")
@@ -3579,6 +3638,7 @@ async def open_links():
     watcher = asyncio.create_task(watch_list(job)) if WATCH_MINUTES > 0 and not DRILL else None
     sharer = asyncio.create_task(keep_sharing_status(job)) if SHARED_STATUS else None
     extras = [asyncio.create_task(keep_house(job))] if (STATUS_PER_PART or TIMING_FILE) else []
+    extras.append(asyncio.create_task(lag_watch(job)))
     if PART_CHECK and PARTS > 1 and not DRILL:
         extras.append(asyncio.create_task(watch_parts(job)))
     if WARM:
