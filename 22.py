@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "LOOK_ONLY", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "LOOK_ONLY", "DRILL_ROWS", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -361,6 +361,7 @@ TIMING_FILE = env("TIMING_FILE", "")
 # DRILL: a speed test. The newest DRILL links in the list are read again, all given out at the same moment (DRILL_AT, or
 # DRILL_WAIT_SECONDS after the run started), and the stopwatch's result is posted. Progress isn't touched.
 DRILL = max(0, env_num("DRILL", 0))
+DRILL_ROWS = {int(x) for x in re.findall(r"[0-9]+", os.environ.get("DRILL_ROWS", ""))}  # these rows, not the newest
 DRILL_AT = env_num("DRILL_AT", 0.0)
 DRILL_WAIT_SECONDS = env_num("DRILL_WAIT_SECONDS", 240.0)
 DRILL_MAX_SECONDS = env_num("DRILL_MAX_SECONDS", 180.0)
@@ -727,7 +728,7 @@ def in_my_part(link, row=0):
 def drill_share(links):
     """DRILL: this machine's share of the speed test - [(row, link)] among the newest DRILL links of the list, given
     out in blocks like a table of new scans would be."""
-    picked = links[-DRILL:] if DRILL else []
+    picked = ([(r, u) for r, u in links if r in DRILL_ROWS] if DRILL_ROWS else links[-DRILL:]) if DRILL else []
     return [(r, u) for i, (r, u) in enumerate(picked) if PARTS <= 1 or (i // BLOCK) % PARTS == PART - 1]
 
 
@@ -808,7 +809,8 @@ def plan(quiet=False):
     if DRILL:  # a speed test: nothing is planned from the progress, and none is kept
         if not quiet:
             mine = drill_share(links)
-            say(f"Speed test: the newest {min(DRILL, len(links)):,} of the {len(links):,} links in the list are read again"
+            say((f"Speed test: {len(DRILL_ROWS)} chosen row{'s' if len(DRILL_ROWS) != 1 else ''}" if DRILL_ROWS else
+                 f"Speed test: the newest {min(DRILL, len(links)):,}") + f" of the {len(links):,} links in the list are read again"
                 + (f"; {len(mine)} of them on this machine (part {PART} of {PARTS})." if PARTS > 1 else "."))
         return [], links, {}
     if STATUS_PER_PART:  # every machine's own file; one from an earlier show is left out whole
