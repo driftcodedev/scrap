@@ -78,7 +78,8 @@ TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS"
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
-           "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS", "RENEW_PASS", "RENEW_MINUTES")
+           "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS", "RENEW_PASS", "RENEW_MINUTES", "RENEW_FIRST_MINUTES",
+           "RENEW_STEP_SECONDS", "RENEW_GAP_SECONDS")
 for _kv in os.environ.get("SET", "").split():
     _k, _, _v = _kv.partition("=")
     if _k in TUNABLE and re.fullmatch(r"[A-Za-z0-9.,:-]+", _v):
@@ -183,13 +184,18 @@ LATE_WATCH_SECONDS = env_num("LATE_WATCH_SECONDS", 0.0)
 WARM = env_bool("WARM", False)
 WARM_START = env_bool("WARM_START", False)
 WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
-# RENEW_PASS: Cloudflare's pass for a site runs out in a browser after some minutes (its cookie says when). A browser
-# with nothing to do then opens one page there straight away and takes the check, so that a scan doesn't have to.
-# Only for RENEW_MINUTES after the run started or the list last changed.
+# RENEW_PASS: Cloudflare's pass for a site runs out in a browser after some minutes, and the next page there then
+# waits 25-50 s for the check. (The date on the pass's cookie is a year off, so it's no help.) The run learns how
+# long a pass lasts on each site from what it sees - how old a browser's pass was when a page still opened without
+# the check, and how old when the check had come back. A browser with nothing to do then opens one page there as
+# soon as its pass is that old and takes the check, so that a scan doesn't have to. While that age isn't known (or
+# only roughly), one browser at a time tries: first when its pass is RENEW_FIRST_MINUTES old, then RENEW_STEP_SECONDS
+# older each time. Only for RENEW_MINUTES after the run started or the list last changed.
 RENEW_PASS = env_bool("RENEW_PASS", False)
 RENEW_MINUTES = env_num("RENEW_MINUTES", 150.0)
-RENEW_GAP_SECONDS = env_num("RENEW_GAP_SECONDS", 240.0)  # never more often than this, per browser and site
-PASS_COOKIE = env("PASS_COOKIE", "cf_clearance")
+RENEW_GAP_SECONDS = env_num("RENEW_GAP_SECONDS", 150.0)  # never more often than this, per browser and site
+RENEW_FIRST_MINUTES = env_num("RENEW_FIRST_MINUTES", 10.0)
+RENEW_STEP_SECONDS = env_num("RENEW_STEP_SECONDS", 150.0)
 WARM_FILE = env("WARM_FILE", "")  # a few links to warm up with, kept scrambled next to the progress file (needs LINK_KEY)
 # Checking the list: LIST_TIP is a quick command that prints the list's latest version, and REFRESH_LINKS then only runs
 # when that changed. For WATCH_HOT_MINUTES after a change the check runs every WATCH_HOT_EVERY seconds.
@@ -1532,7 +1538,7 @@ TIMING_COLS = ["run", "part", "drill", "batch", "row", "cold", "land", "seen", "
                "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto"]
 # c0 / c1: the connection to the site is started / ready; rq: the request for the page goes out; proto: how the
 # browser talked to the site (h2 ...). When c0 = c1 an open connection was used again.
-# pass: seconds Cloudflare's pass for the site still had in that browser when it took the link (under 0: run out).
+# pass: how old (seconds) the browser's pass from Cloudflare for the site was when it took the link (blank: none yet).
 # go: the browser is told to open the page; resp: the site's first answer is there; html: the page's HTML is in;
 # dom: the page is ready for its scripts' results; load: how busy the machine is (processes wanting a processor).
 JS_NAV = ("() => { const n = performance.getEntriesByType('navigation')[0]; "
@@ -1904,7 +1910,7 @@ class Worker:
         self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
         self.nav_go = 0.0  # when the last page was asked for
-        self.pass_until = {}  # site -> when Cloudflare's pass for it runs out in this browser (0 = none with a date)
+        self.pass_at = {}  # site -> when this browser last got Cloudflare's pass there (took the check)
         self.renewed = {}  # site -> when this browser last opened a page there to get a new pass
         self.last_reads = {}  # the read taken last (a later update is compared with it, in numbers)
         self.own = {}  # site -> the page this browser read there last (to get its pass anew with)
@@ -1941,6 +1947,7 @@ class Worker:
         folder = self.job.ext_folder
         self.proven, self.late = 0.0, None
         self.warmed.clear()
+        self.pass_at.clear()  # (a pass belongs to the address it was given on)
         options = dict(headless=HEADLESS, real_chrome=REAL_CHROME, solve_cloudflare=True, hide_canvas=True, block_webrtc=True,
                        timeout=int(PAGE_TIMEOUT_SECONDS * 1000), retries=PAGE_TRIES, user_data_dir=self.profile,
                        extra_flags=[f"--disable-extensions-except={folder}", f"--load-extension={folder}"])
@@ -2142,22 +2149,14 @@ class Worker:
         except Exception as e:
             box["error"] = short(e)
 
-    async def note_pass(self, site, url):
-        """Notes when Cloudflare's pass for this site runs out in this browser: the date on its cookie, nothing else
-        of it."""
-        until = 0.0
-        try:
-            cookies = await asyncio.wait_for(self.browser.context.cookies(url), 5)
-            until = max([float(c.get("expires") or 0) for c in cookies if c.get("name") == PASS_COOKIE] or [0.0])
-        except Exception:
-            pass
-        now = time.time()
-        if until <= now:
-            until = 0.0  # (none, or one without a date)
-        fresh = until > self.pass_until.get(site, 0) + 30
-        self.pass_until[site] = until
-        if fresh:
-            self.job.pass_seen(site, until - now)
+    def pass_note(self, site, check):
+        """A page on `site` just opened in this browser - after Cloudflare's check (check) or without it. Keeps when
+        the browser last got its pass there, and tells the job how old the pass was when it still worked or didn't."""
+        now, got = time.time(), self.pass_at.get(site)
+        if got:
+            self.job.pass_sample(site, (self.nav_go or now) - got, bool(check))
+        if check:
+            self.pass_at[site] = now
 
     @staticmethod
     async def nav_times(page, t):
@@ -2294,8 +2293,8 @@ class Worker:
         self.warm_page = False
         moves, second_look, reopened, full_retry, proxy_moves = 0, False, False, False, 0
         t = job.clock.start(url, self)
-        if self.pass_until.get(site):
-            t["pass"] = round(self.pass_until[site] - time.time())
+        if self.pass_at.get(site):
+            t["pass"] = round(time.time() - self.pass_at[site])
         while True:
             light = LIGHT and not job.light_off and site in self.passed and not full_retry
             t["fresh"] = 0 if site in self.passed else 1
@@ -2344,7 +2343,7 @@ class Worker:
                     self.proven = self.warmed[site] = now
                     self.bad_pages = 0
                     self.late = (now + LATE_WATCH_SECONDS, row, site) if LATE_WATCH_SECONDS > 0 else None
-                    asyncio.ensure_future(self.note_pass(site, url))  # (never holds the read up)
+                    self.pass_note(site, t.get("check"))
                     self.last_reads = reads
                     self.own[site] = url
                     return None, reads
@@ -2450,10 +2449,10 @@ async def warm_up(worker):
         links = job.warm_links.get(site) or [worker.own[site]]
         last = worker.warmed.get(site)
         again = last is not None and now - last > WARM_AGAIN_MINUTES * 60 and now - job.list_changed < 3600
-        until = worker.pass_until.get(site, 0)
-        renew = (RENEW_PASS and 0 < until < now - 1 and now - worker.renewed.get(site, 0) >= RENEW_GAP_SECONDS
-                 and now - max(job.list_changed, job.started) < RENEW_MINUTES * 60)  # the pass has just run out
-        if not links or not (last is None or again or renew) or now < job.site_rest_until.get(site, 0):
+        if not links or now < job.site_rest_until.get(site, 0):
+            continue
+        renew = last is not None and not again and job.renew_due(worker, site, now)  # its pass there is about to be
+        if not (last is None or again or renew):  # ... or has just run out
             continue
         if renew:
             job.renewed += 1
@@ -2462,17 +2461,17 @@ async def warm_up(worker):
         worker.warmed[site], worker.warm_n = now, worker.warm_n + 1  # (also if it fails: tried again later)
         job.warming += 1
         job.busy += 1
-        job.warm_last, fine, moved = now, False, False
+        job.warm_last, fine, moved, tw = now, False, False, {"settle": 0.3}
         try:
             light = LIGHT and not job.light_off and site in worker.passed
             worker.warm_page = True
-            kind, reads = await asyncio.wait_for(worker.visit(url, light, 0.4, {"settle": 0.3}), WARM_MAX_SECONDS)
+            kind, reads = await asyncio.wait_for(worker.visit(url, light, 0.4, tw), WARM_MAX_SECONDS)
             if reads:
                 await worker.forget(reads)  # (read and saved before: not saved again)
             if kind is None:
                 worker.passed.add(site)
                 worker.proven, fine = time.time(), True
-                await worker.note_pass(site, url)  # (no pass with a date there now: no new try before the usual turn)
+                worker.pass_note(site, tw.get("check"))
             elif kind in BLOCK_KINDS and USE_PROXY and not job.stop:
                 say(f"Browser {worker.n}: the address on port {worker.port} is being turned away - it rests "
                     f"{PORT_COOLDOWN_SECONDS // 60} min.")
@@ -2560,7 +2559,10 @@ class Job:
         self.later = {}  # LATER_TRIES: link -> rounds it has failed so far
         self.site_rest = {}  # site -> minutes of its last rest (doubles while it keeps limiting this address)
         self.site_rest_until = {}  # site -> time its rest ends
-        self.pass_life = {}  # site -> how long Cloudflare's pass lasts there (seconds), as far as seen
+        self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
+        self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
+        self.probed = {}  # site -> when a browser last tried whether a pass of that age still works
+        self.site_names = []  # sites in the order they came up ("site 1", "site 2" in the log)
         self.renewed = 0  # RENEW_PASS: pages opened to get a new pass
         self.queued = set()  # links already put in line this run
         self.last_busy = time.time()  # the last time a link was taken (WATCH_MINUTES counts from there)
@@ -2626,16 +2628,42 @@ class Job:
             return SETTLE_FAST_SECONDS
         return SETTLE_SECONDS
 
-    def pass_seen(self, site, seconds):
-        """A browser was just given Cloudflare's pass for `site`, good for `seconds`. Said once per site (and again
-        if it turns out to last longer)."""
-        first = site not in self.pass_life
-        if first or seconds > self.pass_life[site] + 60:
-            self.pass_life[site] = seconds
-            n = list(self.pass_life).index(site) + 1
-            if first:
-                say(f"Cloudflare's pass for site {n} lasts about {seconds / 60:.0f} min in a browser"
-                    + (" - a browser with nothing to do gets a new one as soon as it has run out." if RENEW_PASS else "."))
+    def site_no(self, site):
+        if site not in self.site_names:
+            self.site_names.append(site)
+        return self.site_names.index(site) + 1
+
+    def pass_sample(self, site, age, check):
+        """A browser's pass for `site` was `age` seconds old when it opened a page there - with the check (the pass
+        had run out) or without (it still worked). From these the run learns how long a pass lasts on each site."""
+        if age <= 0:
+            return
+        ok, gone = self.pass_ok.get(site, 0), self.pass_gone.get(site)
+        if not check:
+            self.pass_ok[site] = max(ok, age)
+            if gone is not None and age > gone:
+                del self.pass_gone[site]  # it lasts longer than it looked: one browser at a time finds out again
+        elif age > ok and (gone is None or age < gone - 20):  # (a check on a younger pass than one that worked: a
+            self.pass_gone[site] = age  # one-off, not the pass's age)
+            say(f"Cloudflare's pass for site {self.site_no(site)} had run out in a browser after {age / 60:.1f} min "
+                f"(it still worked at {ok / 60:.1f} min)"
+                + (" - a browser with nothing to do now gets a new one when its pass is that old." if RENEW_PASS else "."))
+
+    def renew_due(self, worker, site, now):
+        """RENEW_PASS: True if this browser should open a page on `site` now to get Cloudflare's pass anew - or, while
+        it isn't known closely how long a pass lasts there, to find out (one browser at a time)."""
+        got = worker.pass_at.get(site)
+        if not (RENEW_PASS and got) or now - worker.renewed.get(site, 0) < RENEW_GAP_SECONDS \
+                or now - max(self.list_changed, self.started) >= RENEW_MINUTES * 60:
+            return False
+        age, ok, gone = now - got, self.pass_ok.get(site, 0), self.pass_gone.get(site)
+        if gone is not None and age >= max(gone, ok + 20):
+            return True
+        if age >= max(RENEW_FIRST_MINUTES * 60, ok + RENEW_STEP_SECONDS) \
+                and now - self.probed.get(site, 0) >= RENEW_STEP_SECONDS:
+            self.probed[site] = now
+            return True
+        return False
 
     def steady_note(self, site, row, changed, late=False):
         """A read from this site was taken: did it change after it first appeared (or after it was taken)?"""
@@ -3029,7 +3057,11 @@ def report(job, final=False):
                             + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
         say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}.")
     if final and job.renewed:
-        say(f"Pages opened to get a new pass from Cloudflare while nothing else was going on: {job.renewed}.")
+        known = ", ".join(f"site {job.site_no(s)}: still good at {job.pass_ok.get(s, 0) / 60:.1f} min"
+                          + (f", run out at {job.pass_gone[s] / 60:.1f} min" if s in job.pass_gone else "")
+                          for s in job.site_names if s in job.pass_ok or s in job.pass_gone)
+        say(f"Pages opened to get a new pass from Cloudflare (or to see if the old one still worked) while nothing "
+            f"else was going on: {job.renewed}." + (f" What was seen of a pass's life - {known}." if known else ""))
     if final and USE_PROXY and pages and job.by_type:
         top = sorted(job.by_type.items(), key=lambda kv: -kv[1])[:6]
         say("Data per page by type: " + ", ".join(f"{k} {v / 1e3 / pages:.0f} KB" for k, v in top)

@@ -116,7 +116,8 @@ env:
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
   WARM: "true" # browsers open when the run starts and pass Cloudflare's check before a scan comes in
   WARM_AGAIN_MINUTES: "20"
-  RENEW_PASS: "true" # a browser whose pass from Cloudflare has run out gets a new one at once, while it has nothing to do
+  RENEW_PASS: "true" # a browser with nothing to do gets Cloudflare's pass anew when its own is as old as passes last
+  RENEW_FIRST_MINUTES: "10" # until that's known: one browser tries when its pass is this old, then every 2.5 min
   HOP_FAST: "true" # a blocked link goes straight to another browser
   TROUBLE_PER_MINUTE: "8" # this many pages failing to open on a machine within a minute...
   TROUBLE_PAUSE_SECONDS: "30" # ...and every browser there waits this long before its next page
@@ -125,7 +126,7 @@ env:
   WARM_AT_ONCE: "4" # warm-up pages open at the same moment on a machine
   WARM_GAP_SECONDS: "1.5"
   WARM_RETRY_MINUTES: "10" # a browser whose warm-up failed warms up again after this long (twice as long each time)
-  WARM_MAX_SECONDS: "60"
+  WARM_MAX_SECONDS: "100" # (a page that has to take the check on the slower site needs close to a minute)
   LOOKUP_MAX_SECONDS: "75" # a link with no result after this long goes to another browser
   STORAGE_MAX_SECONDS: "20"
   PAGE_TIMEOUT_SECONDS: "30"
