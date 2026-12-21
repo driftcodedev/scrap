@@ -278,6 +278,9 @@ LATER_TRIES = env_num("LATER_TRIES", 0)  # a link that ended blocked or in an er
 LATER_SECONDS = env_num("LATER_SECONDS", 45.0)  # ...after this long (twice as long each time), while the run is open
 PROXY_REST_SECONDS = env_num("PROXY_REST_SECONDS", 1800.0)  # an address the proxy didn't let through rests this long
 END_GRACE_SECONDS = env_num("END_GRACE_SECONDS", 0.0)  # browsers still busy this long after nothing is left are stopped
+RESPONSE_MAX_SECONDS = env_num("RESPONSE_MAX_SECONDS", 0.0)  # once the read is in (or given up), the browser tool has
+#                                                              this long to hand the page back (half a second with a read)
+CHECK_MAX_SECONDS = env_num("CHECK_MAX_SECONDS", 0.0)  # longest the passing of Cloudflare's check may take
 LIMIT_WORDS = ("exceeded our limits", "exceeded the limit", "too many requests", "too many searches",
                "rate limit exceeded", "you are being rate limited")
 SITE_WINDOW = 10
@@ -1823,7 +1826,7 @@ class Worker:
     async def on_check_page(page):
         """True if the page's title is that of Cloudflare's check (False too while the page is on the move)."""
         try:
-            title = (await page.title() or "").lower()
+            title = (await asyncio.wait_for(page.title(), 10) or "").lower()
         except Exception:
             return False
         return any(w in title for w in CHALLENGE_TITLES)
@@ -1832,7 +1835,7 @@ class Worker:
         """FAST_PAGE: if Cloudflare's check is on the page, the browser tool passes it. True if there was one.
         (With sure=True the page's title already says so.)"""
         try:
-            kind = self.browser._detect_cloudflare(await page.content())
+            kind = self.browser._detect_cloudflare(await asyncio.wait_for(page.content(), 10))
             if kind == "embedded" and not any(CF_FRAME.match(f.url or "") for f in page.frames):
                 kind = None  # (a check built into the page that isn't up - or isn't needed)
         except Exception:
@@ -1842,10 +1845,15 @@ class Worker:
                 return False
             if not await self.on_check_page(page):
                 return True  # (it passed by itself in the meantime)
-        self.solving = True
-        try:
+        async def solve():
             await self.browser._cloudflare_solver(page)
             await self.browser._wait_for_page_stability(page, True, False)
+
+        self.solving = True
+        try:
+            await (asyncio.wait_for(solve(), CHECK_MAX_SECONDS) if CHECK_MAX_SECONDS > 0 else solve())
+        except asyncio.TimeoutError:
+            pass  # (the caller looks at the page next: if the check is still up, this address isn't let through)
         finally:
             self.solving = False
         return True
@@ -1934,18 +1942,48 @@ class Worker:
         except Exception:
             return {}
 
+    async def fetch_page(self, url, action, how, box, over):
+        """The browser tool opens the page and runs `action` on it. With RESPONSE_MAX_SECONDS, once the action is over
+        the tool has only that long (half a second when the read is in) to put the page's own answer together - now
+        and then it never finishes. Returns the tool's page, or None when it was cut off (what was found is in box)."""
+        call = self.browser.fetch(url, page_action=action, page_setup=self.dont_wait_for_everything,
+                                  google_search=False, **how)
+        if RESPONSE_MAX_SECONDS <= 0:
+            return await call
+        task = asyncio.ensure_future(call)
+        task.add_done_callback(lambda x: x.cancelled() or x.exception())
+        waiter = asyncio.ensure_future(over.wait())
+        try:
+            await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                await asyncio.wait({task}, timeout=0.5 if box.get("reads") else RESPONSE_MAX_SECONDS)
+            if task.done():
+                return task.result()
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            waiter.cancel()
+        if box.get("error") or box.get("reads"):
+            return None
+        raise RuntimeError("Timeout: the page gave no answer once it was open")
+
     async def visit(self, url, light, patience=1, t=None):
-        box = {}
+        box, over = {}, asyncio.Event()
 
         async def action(page):
-            await self.wait_for_read(page, box, patience, t, site_of(url))
+            try:
+                await self.wait_for_read(page, box, patience, t, site_of(url))
+            finally:
+                over.set()
 
         await self.job.calm()
         await self.set_blocking(light)
         how = {"solve_cloudflare": False} if FAST_PAGE else {}  # (wait_for_read has the check passed when there is one)
         try:
-            page = await self.browser.fetch(url, page_action=action, page_setup=self.dont_wait_for_everything,
-                                            google_search=False, **how)
+            page = await self.fetch_page(url, action, how, box, over)
         except Exception:
             reads = await self.read_anyway()
             if reads:  # the page never finished, but the extension read it: that counts
@@ -1954,6 +1992,8 @@ class Worker:
             raise
         if box.get("error"):  # couldn't check the extension's storage: the browser gets started again
             raise RuntimeError(box["error"])
+        if page is None:  # the read is in; only the browser tool's own summary of the page was cut off
+            return None, box["reads"]
         self.last_status = page.status
         kind, reads = classify(page), box.get("reads") or {}
         if FAST_PAGE and kind == "challenge" and reads and (page.status or 200) < 400:

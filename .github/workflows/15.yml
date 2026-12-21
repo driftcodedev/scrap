@@ -20,6 +20,8 @@
 #    again for 10 minutes (then 20, 40...). Five failed warm-ups within 5 minutes switch warm-ups off for 15 minutes;
 #  - 8 pages failing to open on a machine within a minute: every browser there waits 30 s before its next page;
 #  - a link with no result after 75 s goes to another browser, and the log says where the first one was waiting;
+#  - a read that's in is taken at once (the browser tool sometimes never finished its own summary of the page, and
+#    the read waited 75 s for it);
 #  - a page that didn't load is tried again 4 s later by another browser (up to 4 browsers), and a link that still
 #    fails is tried again 45 s, 90 s, 3 min and 6 min later while the run is open;
 #  - a browser never keeps a link while it waits for an address; a run that has nothing left ends within 2 minutes.
@@ -133,6 +135,8 @@ env:
   START_GAP_SECONDS: "0.25" # between two pages' starts (so 12 pages don't start in the same instant)
   PROXY_REST_SECONDS: "120" # an address the proxy didn't let through rests this long
   END_GRACE_SECONDS: "120" # a browser still busy this long after nothing is left is stopped
+  RESPONSE_MAX_SECONDS: "5" # once a read is in, it doesn't wait for the browser tool's own summary of the page
+  CHECK_MAX_SECONDS: "45" # longest the passing of Cloudflare's check may take on one page
   NO_READ_FAILS: "false" # a scan with nothing on its page (a misread barcode) doesn't count toward stopping the run
   LIGHT: "true" # skip pictures, fonts, video and trackers
   USE_PROXY: "true"
