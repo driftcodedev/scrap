@@ -99,8 +99,8 @@ env:
   RUN_MINUTES: "300" # a run stops after this long (GitHub's limit is 6 hours); the next one carries on
   KEEP_GOING: "true" # start the next run straight away if scans are left (or a show is still on)
   WATCH_MINUTES: "120" # stay open this long after the last scan, looking for new ones
-  WATCH_EVERY: "2" # seconds between looks...
-  WATCH_HOT_EVERY: "1" # ...and for 15 minutes after a scan came in
+  WATCH_EVERY: "1.5" # seconds between looks...
+  WATCH_HOT_EVERY: "0.5" # ...and for 15 minutes after a scan came in
   WATCH_HOT_MINUTES: "15"
   RESTART_ON_CLEAR: "true" # scans.csv cleared for a new show: open every scan in it again
   FAST_SAVE: "true" # save each read as soon as it's read
@@ -112,9 +112,10 @@ env:
   FAST_PAGE: "true" # don't wait 5 s on every page for a Cloudflare check that isn't there; watch for the read at once
   POLL_SECONDS: "0.25"
   SETTLE_SECONDS: "5" # a read counts as finished after this long without changing...
-  SETTLE_FAST_SECONDS: "1.5" # ...or this long, once the last SETTLE_AFTER reads all came in whole
+  SETTLE_FAST_SECONDS: "0.7" # ...or this long, once the last SETTLE_AFTER reads all came in whole
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
+  SHARE_FIRST: "true"      # a read goes to scan-results' queue the moment it is in (not behind the inbox save)
   KEEP_FULL: "true"        # a page that drops a piece of its read again (its picture links, when a picture
                            # didn't load): the fuller read is the one saved, the emptier one never is
   PICTURE_STANDIN: "true"  # a skipped picture is answered with a one-dot picture instead of an error, so the

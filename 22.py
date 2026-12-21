@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -196,6 +196,7 @@ WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
 # UNFINISHED_MAX_SECONDS: a read that still holds a piece the page was seen to take away again (on that site,
 # after it had finished loading) is waited for this long at most, counted from when the read first appeared.
 UNFINISHED_MAX_SECONDS = env_num("UNFINISHED_MAX_SECONDS", 0.0)
+SHARE_FIRST = env_bool("SHARE_FIRST", False)  # a read is handed to the share repo's queue the moment it is in
 KEEP_FULL = env_bool("KEEP_FULL", False)  # a page drops a piece of its read again: the fuller read is the one saved
 PICTURE_STANDIN = env_bool("PICTURE_STANDIN", False)  # a skipped picture gets a one-dot picture, not an error
 ONE_DOT = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"  # (a 1 x 1 see-through GIF)
@@ -1358,7 +1359,21 @@ class Saver:
             old = self.pending.get(key)
             if old is None or str(rec.get("read_at", "")) >= str(old.get("read_at", "")):
                 self.pending[key] = rec
+                if SHARE_FIRST and SHARE_PARALLEL and self.share.on and rec != old:
+                    self.share_now(key, rec, link)
             self.links.setdefault(key, set()).add(link)
+
+    def share_now(self, key, rec, link):
+        """SHARE_FIRST: the read goes to the share repo's queue right away, under the file name the inbox save will
+        use as well, so it doesn't wait behind an inbox save that is under way."""
+        k = (key, str(rec.get("read_at", "")))
+        stamp = max(int(time.time() * 1000), self.stamps.get(k, 0) + 1)  # (a newer version: a newer name)
+        self.stamps[k] = stamp
+        f = file_for(rec, stamp)
+        if f:
+            if self.clock is not None:
+                self.clock.named(f[0], set(self.links.get(key, ())) | {link})
+            self.share.add([f])
 
     async def flush(self, force=False):
         async with self.lock:
@@ -1375,7 +1390,7 @@ class Saver:
                     files.append(f)
                     if self.clock is not None:
                         self.clock.named(f[0], links.get(key, ()))
-            if SHARE_PARALLEL:
+            if SHARE_PARALLEL and not SHARE_FIRST:
                 self.share.add(files)  # (the same moment as the inbox; a file that's there already is left as it is)
             try:
                 began, n = time.time(), None
