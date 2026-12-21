@@ -298,6 +298,7 @@ JS_WHERE = r"""(certs) => {
           attNums: drop(att), imgNums: drop(img), txtNums: drop(txt), hidden: hidden.length, hidNums: drop(hid)};
 }"""  # logs what a warm-up page is made of (sizes and counts, never content)
 EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
+ATTACHED = {"spec": 0, "data": 0, "chars": 0}  # how many reads got an extra key this run (for the log)
 JS_SPEC = r"""() => {
   for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
     const m = /\/spec\/[a-z0-9-]+\/(\d{1,12})(?:[\/?#]|$)/i.exec(a.getAttribute('href') || '');
@@ -2508,6 +2509,7 @@ class Worker:
                 for key in found:
                     if spec:
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, spec=str(spec))
+                        ATTACHED["spec"] += 1
                     if len(EXTRAS) > 5000:
                         EXTRAS.pop(next(iter(EXTRAS)))
             if found and ATTACH_DATA and not t.get("warm"):
@@ -2517,6 +2519,8 @@ class Worker:
                     data, sizes = await self.data_for(page, str(rec.get("cert") or ""))
                     if data:
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=data)
+                        ATTACHED["data"] += 1
+                        ATTACHED["chars"] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
                     if sum(sizes.values()) > ATTACH_MAX_BYTES and site not in self.job.too_big:
                         self.job.too_big.add(site)
                         say(f"Site {self.job.site_no(site)}: the data for a read came to {sum(sizes.values()):,} "
@@ -3541,6 +3545,9 @@ def report(job, final=False):
             if v:
                 took.append(f"{name} {sum(v) / len(v):.1f} s a save ({len(v)} saves, longest {max(v):.1f} s"
                             + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
+        if ATTACHED["spec"] or ATTACHED["data"]:
+            say(f"Added to the reads: the spec number on {ATTACHED['spec']}, data on {ATTACHED['data']}"
+                + (f" (about {ATTACHED['chars'] // ATTACHED['data']:,} characters each)" if ATTACHED["data"] else "") + ".")
         if lane_set():
             say(f"Direct lane: links that came in over it: {LANE['links']}; reads posted to it: {LANE['posted']}"
                 + (f", {LANE['lost']} posts didn't go through" if LANE["lost"] else "")
