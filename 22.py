@@ -2584,6 +2584,7 @@ class Job:
         self.site_rest_until = {}  # site -> time its rest ends
         self.volatile = {}  # site -> names of pieces the page takes away again once it has finished loading
         self.vol_stuck = {}  # (site, name) -> reads in a row that still held the piece when their wait was over
+        self.vol_dropped = {}  # site -> pieces this run stopped waiting for (they stayed three reads in a row)
         self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
         self.pass_gone = {}  # site -> the youngest a pass was (s) when the check had come back
@@ -2684,6 +2685,7 @@ class Job:
             n = self.vol_stuck[(site, k)] = (self.vol_stuck.get((site, k), 0) + 1) if held else 0
             if n >= 3:
                 self.volatile[site].discard(k)
+                self.vol_dropped.setdefault(site, set()).add(k)
                 say(f"A piece that site {self.site_no(site)}'s pages were seen to take away stayed on three reads in a "
                     "row - reads are no longer held up for it.")
 
@@ -3308,6 +3310,31 @@ def warm_memory():
     return memo
 
 
+def memo_text(old, links, pieces, dropped):
+    """The memo file's new text. links: the warm-up links to keep (None: those already in the file). The pieces other
+    runs learned stay, plus this run's, minus the ones this run stopped waiting for."""
+    try:
+        was = json.loads(unseal(old or "") or "{}")
+        if not isinstance(was, dict):
+            was = {}
+    except (ValueError, AttributeError, TypeError):
+        was = {}
+    kept = was.pop("~pieces", None)
+    merged = {}
+    for s, names in (kept.items() if isinstance(kept, dict) else ()):
+        if isinstance(names, list):
+            merged[str(s)] = {str(n) for n in names[:8]}
+    for s, names in pieces.items():
+        merged.setdefault(s, set()).update(names)
+    for s, names in dropped.items():
+        merged.get(s, set()).difference_update(names)
+    merged = {s: sorted(v)[:8] for s, v in merged.items() if v}
+    body = dict(was if links is None else links)
+    if merged:
+        body["~pieces"] = merged
+    return seal(json.dumps(body))
+
+
 async def save_progress(job, final=False):
     """Saves to this repo what's new: this machine's progress file, the stopwatch's rows, the warm-up links (scrambled).
     Row numbers, scrambled codes and times only - a progress text with a link in it is never saved."""
@@ -3323,12 +3350,14 @@ async def save_progress(job, final=False):
         if rows:
             files[TIMING_FILE] = lambda old: timing_text(old, rows)
             what.append(f"{TIMING_FILE}: {len(rows)} stopwatch row{'s' if len(rows) != 1 else ''}")
-    if WARM and WARM_FILE and LINK_KEY and PART == 1 and not DRILL:
+    if WARM and WARM_FILE and LINK_KEY and PART == 1:
         memo = {s: v[:12] for s, v in job.warm_links.items() if v}
         pieces = {s: sorted(v) for s, v in job.volatile.items() if v}
-        if memo and ((memo != job.warm_memo and (final or time.time() - job.warm_saved > 1800))
-                     or pieces != job.vol_saved):
-            files[WARM_FILE] = seal(json.dumps(dict(memo, **({"~pieces": pieces} if pieces else {}))))
+        links_due = not DRILL and memo != job.warm_memo and (final or time.time() - job.warm_saved > 1800)
+        if (memo and links_due) or pieces != job.vol_saved:
+            links = None if DRILL else memo  # (a speed test leaves the warm-up links as they are)
+            dropped = {s: set(v) for s, v in job.vol_dropped.items()}
+            files[WARM_FILE] = lambda old: memo_text(old, links, pieces, dropped)
         else:
             memo = None
     if not files:
@@ -3529,6 +3558,10 @@ async def open_links():
     if UNFINISHED_MAX_SECONDS > 0:
         job.volatile = {s: set(v) for s, v in VOLATILE_MEMO.items()}
         job.vol_saved = {s: sorted(v) for s, v in job.volatile.items() if v}
+        if job.vol_saved and UNFINISHED_MAX_SECONDS > 0:
+            say(f"Known from earlier runs: {len(job.vol_saved)} site{'s' if len(job.vol_saved) != 1 else ''} whose pages "
+                "show a piece of the read for a moment and take it away again - those reads are waited for until it "
+                f"is gone ({UNFINISHED_MAX_SECONDS:.0f} s at most).")
     in_drill = {u for _, u in drill}
     job.note_warm([(r, u) for r, u in links if u not in in_drill], job.warm_memo)
     if DRILL and WARM:  # a site only the test's own links are on: the browsers warm up on those
