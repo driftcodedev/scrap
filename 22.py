@@ -78,7 +78,7 @@ TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS"
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
-           "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS")
+           "TREE_SAVE", "WATCH_EVERY", "RESPONSE_MAX_SECONDS", "CHECK_MAX_SECONDS", "RENEW_PASS", "RENEW_MINUTES")
 for _kv in os.environ.get("SET", "").split():
     _k, _, _v = _kv.partition("=")
     if _k in TUNABLE and re.fullmatch(r"[A-Za-z0-9.,:-]+", _v):
@@ -183,6 +183,13 @@ LATE_WATCH_SECONDS = env_num("LATE_WATCH_SECONDS", 0.0)
 WARM = env_bool("WARM", False)
 WARM_START = env_bool("WARM_START", False)
 WARM_AGAIN_MINUTES = env_num("WARM_AGAIN_MINUTES", 20.0)
+# RENEW_PASS: Cloudflare's pass for a site runs out in a browser after some minutes (its cookie says when). A browser
+# with nothing to do then opens one page there straight away and takes the check, so that a scan doesn't have to.
+# Only for RENEW_MINUTES after the run started or the list last changed.
+RENEW_PASS = env_bool("RENEW_PASS", False)
+RENEW_MINUTES = env_num("RENEW_MINUTES", 150.0)
+RENEW_GAP_SECONDS = env_num("RENEW_GAP_SECONDS", 240.0)  # never more often than this, per browser and site
+PASS_COOKIE = env("PASS_COOKIE", "cf_clearance")
 WARM_FILE = env("WARM_FILE", "")  # a few links to warm up with, kept scrambled next to the progress file (needs LINK_KEY)
 # Checking the list: LIST_TIP is a quick command that prints the list's latest version, and REFRESH_LINKS then only runs
 # when that changed. For WATCH_HOT_MINUTES after a change the check runs every WATCH_HOT_EVERY seconds.
@@ -1522,11 +1529,15 @@ def list_time():
 # ---------- the stopwatch ----------
 TIMING_COLS = ["run", "part", "drill", "batch", "row", "cold", "land", "seen", "start", "page", "first", "last", "taken",
                "inbox", "share", "changes", "bytes", "browser", "busy", "fresh", "check", "tries", "how",
-               "go", "resp", "html", "dom", "load"]
+               "go", "resp", "html", "dom", "load", "pass", "c0", "c1", "rq", "proto"]
+# c0 / c1: the connection to the site is started / ready; rq: the request for the page goes out; proto: how the
+# browser talked to the site (h2 ...). When c0 = c1 an open connection was used again.
+# pass: seconds Cloudflare's pass for the site still had in that browser when it took the link (under 0: run out).
 # go: the browser is told to open the page; resp: the site's first answer is there; html: the page's HTML is in;
 # dom: the page is ready for its scripts' results; load: how busy the machine is (processes wanting a processor).
 JS_NAV = ("() => { const n = performance.getEntriesByType('navigation')[0]; "
-          "return n ? [performance.timeOrigin, n.responseStart, n.responseEnd, n.domInteractive] : null; }")
+          "return n ? [performance.timeOrigin, n.responseStart, n.responseEnd, n.domInteractive, n.connectStart, "
+          "n.connectEnd, n.requestStart, String(n.nextHopProtocol || '').slice(0, 12)] : null; }")
 TIMING_KEEP = 6000  # rows kept in TIMING_FILE
 HOW = {"read": 1, "no read": 2, "blocked": 3, "error": 4, "not found": 5, "late": 6, "ready": 7}
 
@@ -1660,7 +1671,8 @@ class Clock:
         d["tries"] += 1
         self.parked.discard(link)
         d.setdefault("start", time.time())
-        for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load"):
+        for k in ("page", "first", "last", "taken", "changes", "bytes", "check", "go", "resp", "html", "dom", "load",
+                  "pass", "c0", "c1", "rq", "proto"):
             d.pop(k, None)  # (an earlier try's)
         d.update(browser=worker.n, busy=self.job.busy)
         return d
@@ -1892,6 +1904,10 @@ class Worker:
         self.bad_pages = 0  # pages in a row that didn't load on this browser
         self.late = None  # LATE_WATCH: (until when, row, site) of the last read taken
         self.nav_go = 0.0  # when the last page was asked for
+        self.pass_until = {}  # site -> when Cloudflare's pass for it runs out in this browser (0 = none with a date)
+        self.renewed = {}  # site -> when this browser last opened a page there to get a new pass
+        self.last_reads = {}  # the read taken last (a later update is compared with it, in numbers)
+        self.own = {}  # site -> the page this browser read there last (to get its pass anew with)
         self.ready = False  # the browser is open and the extension answers
         self.warm_page = False  # WARM: the page that's open was only opened to warm up (its read was saved long ago)
 
@@ -2126,6 +2142,23 @@ class Worker:
         except Exception as e:
             box["error"] = short(e)
 
+    async def note_pass(self, site, url):
+        """Notes when Cloudflare's pass for this site runs out in this browser: the date on its cookie, nothing else
+        of it."""
+        until = 0.0
+        try:
+            cookies = await asyncio.wait_for(self.browser.context.cookies(url), 5)
+            until = max([float(c.get("expires") or 0) for c in cookies if c.get("name") == PASS_COOKIE] or [0.0])
+        except Exception:
+            pass
+        now = time.time()
+        if until <= now:
+            until = 0.0  # (none, or one without a date)
+        fresh = until > self.pass_until.get(site, 0) + 30
+        self.pass_until[site] = until
+        if fresh:
+            self.job.pass_seen(site, until - now)
+
     @staticmethod
     async def nav_times(page, t):
         """The stopwatch's finer marks for a page that was read: when the site's first answer came, when the page's
@@ -2134,6 +2167,9 @@ class Worker:
             v = await asyncio.wait_for(page.evaluate(JS_NAV), 3)
             if v and v[0] and v[1]:
                 t.update(resp=(v[0] + v[1]) / 1000, html=(v[0] + v[2]) / 1000, dom=(v[0] + v[3]) / 1000)
+                if len(v) > 7:
+                    t.update(c0=(v[0] + v[4]) / 1000, c1=(v[0] + v[5]) / 1000, rq=(v[0] + v[6]) / 1000,
+                             proto=re.sub(r"[^A-Za-z0-9./-]", "", str(v[7])))
         except Exception:
             pass
 
@@ -2258,6 +2294,8 @@ class Worker:
         self.warm_page = False
         moves, second_look, reopened, full_retry, proxy_moves = 0, False, False, False, 0
         t = job.clock.start(url, self)
+        if self.pass_until.get(site):
+            t["pass"] = round(self.pass_until[site] - time.time())
         while True:
             light = LIGHT and not job.light_off and site in self.passed and not full_retry
             t["fresh"] = 0 if site in self.passed else 1
@@ -2306,6 +2344,9 @@ class Worker:
                     self.proven = self.warmed[site] = now
                     self.bad_pages = 0
                     self.late = (now + LATE_WATCH_SECONDS, row, site) if LATE_WATCH_SECONDS > 0 else None
+                    asyncio.ensure_future(self.note_pass(site, url))  # (never holds the read up)
+                    self.last_reads = reads
+                    self.own[site] = url
                     return None, reads
                 if light:
                     full_retry = True  # maybe skipping something stopped the read: try once in full
@@ -2341,6 +2382,30 @@ class Worker:
             return kind, {}
 
 
+def read_diff(old, new):
+    """How a newer read differs from the one taken before - numbers only: (fields added, dropped, filled in, emptied,
+    changed, characters more or fewer)."""
+    def empty(v):
+        return v is None or v == "" or v == [] or v == {}
+
+    added = dropped = filled = emptied = changed = 0
+    for key, rec in new.items():
+        before = (old or {}).get(key)
+        if not isinstance(before, dict) or not isinstance(rec, dict):
+            continue
+        added += sum(1 for k in rec if k not in before)
+        dropped += sum(1 for k in before if k not in rec)
+        for k in rec:
+            if k in before and k != "read_at" and rec[k] != before[k]:
+                if empty(before[k]):
+                    filled += 1
+                elif empty(rec[k]):
+                    emptied += 1
+                else:
+                    changed += 1
+    return added, dropped, filled, emptied, changed, len(json.dumps(new)) - len(json.dumps(old or {}))
+
+
 async def late_update(worker):
     """LATE_WATCH: the page of the last read is still open. If the extension has updated its read since it was taken,
     the newer read is saved too. True while the watch is still on."""
@@ -2359,7 +2424,13 @@ async def late_update(worker):
         job.saver.add(found, "")
         job.steady_note(site, row, True, late=True)
         job.clock.mark(HOW["late"], row=row, taken=time.time(), browser=worker.n, bytes=len(json.dumps(found)))
-        say(f"Row {row}: the extension updated its read after it was taken - the newer read is saved as well.")
+        try:
+            a, d, f, e, c, n = read_diff(worker.last_reads, found)
+            how = f" ({a} fields added, {d} dropped, {f} filled in, {e} emptied, {c} changed; {n:+d} characters)"
+        except Exception:
+            how = ""
+        worker.last_reads = found
+        say(f"Row {row}: the extension updated its read after it was taken{how} - the newer read is saved as well.")
         if FAST_SAVE:
             job.saver.soon(job)
         else:
@@ -2375,11 +2446,18 @@ async def warm_up(worker):
         return False
     if now < max(job.warm_off_until, worker.warm_next, job.warm_last + WARM_GAP_SECONDS):
         return False
-    for site, links in job.warm_links.items():
+    for site in list(dict.fromkeys(list(job.warm_links) + list(worker.own))):
+        links = job.warm_links.get(site) or [worker.own[site]]
         last = worker.warmed.get(site)
         again = last is not None and now - last > WARM_AGAIN_MINUTES * 60 and now - job.list_changed < 3600
-        if not links or not (last is None or again) or now < job.site_rest_until.get(site, 0):
+        until = worker.pass_until.get(site, 0)
+        renew = (RENEW_PASS and 0 < until < now - 1 and now - worker.renewed.get(site, 0) >= RENEW_GAP_SECONDS
+                 and now - max(job.list_changed, job.started) < RENEW_MINUTES * 60)  # the pass has just run out
+        if not links or not (last is None or again or renew) or now < job.site_rest_until.get(site, 0):
             continue
+        if renew:
+            job.renewed += 1
+            worker.renewed[site] = now
         url = links[((PART - 1) * BROWSERS + worker.n - 1 + worker.warm_n) % len(links)]
         worker.warmed[site], worker.warm_n = now, worker.warm_n + 1  # (also if it fails: tried again later)
         job.warming += 1
@@ -2394,6 +2472,7 @@ async def warm_up(worker):
             if kind is None:
                 worker.passed.add(site)
                 worker.proven, fine = time.time(), True
+                await worker.note_pass(site, url)  # (no pass with a date there now: no new try before the usual turn)
             elif kind in BLOCK_KINDS and USE_PROXY and not job.stop:
                 say(f"Browser {worker.n}: the address on port {worker.port} is being turned away - it rests "
                     f"{PORT_COOLDOWN_SECONDS // 60} min.")
@@ -2481,6 +2560,8 @@ class Job:
         self.later = {}  # LATER_TRIES: link -> rounds it has failed so far
         self.site_rest = {}  # site -> minutes of its last rest (doubles while it keeps limiting this address)
         self.site_rest_until = {}  # site -> time its rest ends
+        self.pass_life = {}  # site -> how long Cloudflare's pass lasts there (seconds), as far as seen
+        self.renewed = 0  # RENEW_PASS: pages opened to get a new pass
         self.queued = set()  # links already put in line this run
         self.last_busy = time.time()  # the last time a link was taken (WATCH_MINUTES counts from there)
 
@@ -2544,6 +2625,17 @@ class Job:
         if SETTLE_FAST_SECONDS < SETTLE_SECONDS and site not in self.unsteady and steady:
             return SETTLE_FAST_SECONDS
         return SETTLE_SECONDS
+
+    def pass_seen(self, site, seconds):
+        """A browser was just given Cloudflare's pass for `site`, good for `seconds`. Said once per site (and again
+        if it turns out to last longer)."""
+        first = site not in self.pass_life
+        if first or seconds > self.pass_life[site] + 60:
+            self.pass_life[site] = seconds
+            n = list(self.pass_life).index(site) + 1
+            if first:
+                say(f"Cloudflare's pass for site {n} lasts about {seconds / 60:.0f} min in a browser"
+                    + (" - a browser with nothing to do gets a new one as soon as it has run out." if RENEW_PASS else "."))
 
     def steady_note(self, site, row, changed, late=False):
         """A read from this site was taken: did it change after it first appeared (or after it was taken)?"""
@@ -2936,6 +3028,8 @@ def report(job, final=False):
                 took.append(f"{name} {sum(v) / len(v):.1f} s a save ({len(v)} saves, longest {max(v):.1f} s"
                             + (f"; sending alone {sum(s) / len(s):.1f} s" if s else "") + ")")
         say("Saving took: " + "; ".join(took) + f". Lighter saves: {'on' if TREE_SAVE else 'off'}.")
+    if final and job.renewed:
+        say(f"Pages opened to get a new pass from Cloudflare while nothing else was going on: {job.renewed}.")
     if final and USE_PROXY and pages and job.by_type:
         top = sorted(job.by_type.items(), key=lambda kv: -kv[1])[:6]
         say("Data per page by type: " + ", ".join(f"{k} {v / 1e3 / pages:.0f} KB" for k, v in top)
