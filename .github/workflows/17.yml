@@ -69,6 +69,9 @@ env:
   INBOX_FOLDER: "cardladder" # these reads go here
   SHARE_REPO: "driftcodedev/scan-results" # and a copy of each one here, history kept at one entry
   SHARE_FOLDER: "cardladder"
+  ATTACH: "true" # each read's file also gets the page's spec number as the new key "spec" (the extension's keys stay as they are)
+  ATTACH_DATA: "true" # ...and, on a page without a spec link, the key "data": the numbers the page holds beside the cert
+  ATTACH_MAX_BYTES: "20000" # "data" never gets bigger than this
   LINKS_FILE: "list.csv"
   LINK_COLUMN: "0"
   REPO_DIR: work

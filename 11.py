@@ -231,6 +231,66 @@ BLOCK_PATTERNS = ([{"resourceType": t, "requestStage": "Request"} for t in ("Ima
 SECRETS = [s for s in (PASSWORD, KEY, LINK_KEY, SHARE_KEY) if len(s) >= 6]  # (links with a password in them are hidden whole anyway)
 URL_RE = re.compile(r"""\b(?:https?|wss?|file)://[^\s"'<>)]+""", re.I)
 HOSTS_RE = None  # the hostnames in the links file, hidden from all output
+# ATTACH: each read's file also gets what the page itself says about the card, as new keys after the extension's own
+# (none of those is touched): "spec" = the number in the page's spec link; with ATTACH_DATA, on a page without such a
+# link, "data" = the page's own answers that name the cert, and the link addresses, picture addresses, attributes and
+# scripts in the page that hold a number. Nothing extra is asked of the site.
+ATTACH = env_bool("ATTACH", False)
+ATTACH_DATA = env_bool("ATTACH_DATA", False)
+ATTACH_MAX_BYTES = int(float(os.environ.get("ATTACH_MAX_BYTES", "") or 20000))
+EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
+ATTACHED = {"spec": 0, "data": 0, "chars": 0}  # how many reads got an extra key this run (for the log)
+JS_SPEC = r"""() => {
+  for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
+    const m = /\/spec\/[a-z0-9-]+\/(\d{1,12})(?:[\/?#]|$)/i.exec(a.getAttribute('href') || '');
+    if (m) return m[1];
+  }
+  return '';
+}"""
+JS_DATA = r"""(cert) => {
+  const NUM = /(?<![0-9])[0-9]{5,9}(?![0-9])/;
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
+  const has = s => NUM.test(cert ? (s || '').split(cert).join(' ') : (s || ''));  // a number that isn't the cert
+  const uniq = a => [...new Set(a)];
+  const links = [], pictures = [], attributes = [], scripts = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    const p = u.pathname + u.search;
+    if (p.length <= 400 && has(p)) links.push(two(u.hostname) === mine ? p : u.href);
+  }
+  for (const el of document.querySelectorAll('img, source')) {
+    const s = el.getAttribute('src') || el.getAttribute('srcset') || '';
+    if (s.length <= 400 && has(s)) pictures.push(s);
+  }
+  const skip = new Set(['href', 'src', 'srcset', 'style', 'class', 'd', 'points', 'viewbox', 'transform']);
+  for (const el of document.querySelectorAll('*')) for (const a of el.attributes) {
+    if (!skip.has(a.name.toLowerCase()) && a.value.length <= 300 && has(a.value)) attributes.push(a.name + '=' + a.value);
+  }
+  for (const s of document.querySelectorAll('script:not([src])')) {
+    const t = s.textContent || '';
+    if (cert && t.includes(cert)) scripts.push(t);
+  }
+  return {links: uniq(links).slice(0, 40), pictures: uniq(pictures).slice(0, 20),
+          attributes: uniq(attributes).slice(0, 40), scripts: scripts.slice(0, 4)};
+}"""
+
+
+def page_data(parts, answers, room):
+    """The "data" key for a read: the page's own answers that name the cert, and what JS_DATA found in the page.
+    Empty parts are left out; when it wouldn't fit in `room` characters the scripts go first, then the answers.
+    Returns (data or None, the sizes of its parts)."""
+    data = {}
+    if answers:
+        data["answers"] = answers
+    for k in ("links", "pictures", "attributes", "scripts"):
+        if (parts or {}).get(k):
+            data[k] = parts[k]
+    size = lambda d: len(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+    sizes = {k: size(v) for k, v in data.items()}
+    for k in ("scripts", "answers", "attributes", "pictures", "links"):
+        if data and size(data) > room:
+            data.pop(k, None)
+    return (data or None), sizes
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 
@@ -570,9 +630,12 @@ def inbox_url():
     return INBOX_URL or f"https://x-access-token:{quote(KEY, safe='')}@github.com/{INBOX_REPO}.git"
 
 
-def file_for(rec, ms):
-    """(file name, bytes) for one read, exactly as the extension names and writes it. None if incomplete."""
+def file_for(rec, ms, extra=None):
+    """(file name, bytes) for one read, exactly as the extension names and writes it. None if incomplete.
+    ATTACH: extra keys from the page itself follow the extension's own; a key the extension wrote is never replaced."""
     rec = {k: v for k, v in rec.items() if k != "file"}
+    for k, v in (extra or {}).items():
+        rec.setdefault(k, v)
     grader = re.sub(r"[^a-z0-9-]", "", str(rec.get("grader") or "").lower())
     cert = str(rec.get("cert") or "")
     if not grader or not re.fullmatch(r"\d{4,14}", cert) or not rec.get("read_at"):
@@ -882,7 +945,7 @@ class Saver:
                 return
             batch, links = dict(self.pending), {k: set(v) for k, v in self.links.items()}
             ms = int(time.time() * 1000)
-            files = [f for i, rec in enumerate(batch.values()) if (f := file_for(rec, ms + i))]
+            files = [f for i, (key, rec) in enumerate(batch.items()) if (f := file_for(rec, ms + i, EXTRAS.get(key)))]
             try:
                 n = await asyncio.to_thread(push_reads_fast, files) if FAST_SAVE and files else None
                 if n is None:
@@ -1058,6 +1121,8 @@ class Worker:
         self.blocking = False
         self.last_status = None  # the HTTP status of the last page, for messages
         self.last_problem = ""  # why the last page didn't load, for messages
+        self.answers = []  # ATTACH_DATA: (kind, text) of the answers the page on view got from its own site
+        self.page_url = ""
 
     async def ip_timezone(self):
         """(time zone of this port's address or None, True if the proxy address itself didn't get through)."""
@@ -1110,6 +1175,8 @@ class Worker:
         await self.browser.start()
         ctx = self.browser.context
         ctx.on("requestfinished", self.job.count_bytes)
+        if ATTACH and ATTACH_DATA:
+            ctx.on("response", self.keep_answer)
         self.cdp, self.blocking = [], False
         for p in ctx.pages:
             await self.attach(p)
@@ -1201,6 +1268,67 @@ class Worker:
     async def forget(self, reads):
         await self.storage(JS_FORGET, [[k, r.get("read_at")] for k, r in reads.items()])
 
+    def keep_answer(self, response):
+        """ATTACH_DATA: notes the answers the page on view asks its own site for while it loads - text of any kind
+        (JSON, HTML pieces, plain text), at most 16 a page. Nothing extra is asked of the site."""
+        try:
+            rq = response.request
+            if rq.resource_type not in ("xhr", "fetch") or len(self.answers) >= 16:
+                return
+            kind = (response.headers.get("content-type") or "").lower().split(";")[0].strip()
+            if kind and not (kind.startswith("text/") or any(w in kind for w in ("json", "xml", "javascript", "x-component"))):
+                return
+            two = lambda u: ".".join((urlparse(u).hostname or "").split(".")[-2:])
+            if two(response.url) and two(response.url) == two(self.page_url):
+                asyncio.ensure_future(self.take_answer(response, self.answers, kind or "unnamed"))
+        except Exception:
+            pass
+
+    async def take_answer(self, response, into, kind):
+        try:
+            body = await response.body()
+            if body and len(body) <= 200000:
+                into.append((kind, body.decode("utf-8", "replace")))
+        except Exception:
+            pass
+
+    async def data_for(self, page, cert):
+        """ATTACH_DATA: (the "data" key for the read on this page or None, the sizes of its parts). Nothing is asked
+        of the site: it is what the page already holds."""
+        answers = []
+        for _, a in self.answers:
+            if len(cert) >= 6 and cert in a and len(a) <= ATTACH_MAX_BYTES:
+                try:
+                    answers.append(json.loads(a))
+                except ValueError:
+                    answers.append(a)
+        try:
+            parts = await asyncio.wait_for(page.evaluate(JS_DATA, cert if len(cert) >= 6 else ""), 3)
+        except Exception:
+            parts = {}
+        return page_data(parts, answers, ATTACH_MAX_BYTES)
+
+    async def attach_extras(self, page, found):
+        """ATTACH: notes the extra keys for the reads just taken from this page (never holds a read back long)."""
+        try:
+            spec = await asyncio.wait_for(page.evaluate(JS_SPEC), 2)
+        except Exception:
+            spec = ""
+        for key, rec in found.items():
+            had = EXTRAS.get(key) or {}
+            if spec:
+                ATTACHED["spec"] += "spec" not in had  # (each read counted once)
+                EXTRAS[key] = dict(had, spec=str(spec))
+            elif ATTACH_DATA:
+                data, _ = await self.data_for(page, str(rec.get("cert") or ""))
+                if data:
+                    if "data" not in had:
+                        ATTACHED["data"] += 1
+                        ATTACHED["chars"] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+                    EXTRAS[key] = dict(had, data=data)
+            while len(EXTRAS) > 5000:
+                EXTRAS.pop(next(iter(EXTRAS)))
+
     async def wait_for_read(self, page, box, patience=1):
         """Runs after Cloudflare's check: waits until the extension has read the page and stopped changing."""
         try:
@@ -1222,6 +1350,8 @@ class Worker:
                 if found and now - start > READ_WAIT_SECONDS + 30:
                     break
                 await asyncio.sleep(0.5)
+            if found and ATTACH:
+                await self.attach_extras(page, found)
             box["reads"] = found
         except Exception as e:
             box["error"] = short(e)
@@ -1263,6 +1393,7 @@ class Worker:
 
     async def visit(self, url, light, patience=1):
         box = {}
+        self.answers, self.page_url = [], url  # (a new page: its own answers only)
 
         async def action(page):
             await self.wait_for_read(page, box, patience)
@@ -1619,6 +1750,9 @@ def report(job, final=False):
         line += f" Addresses turned away by the site (and rested): {s['turned away']}."
     if job.saver.share.on:
         line += f" {job.saver.share.copied} copied to {share_name()}."
+    if ATTACHED["spec"] or ATTACHED["data"]:
+        line += (f" Added to the reads: the spec number on {ATTACHED['spec']}, data on {ATTACHED['data']}"
+                 + (f" (about {ATTACHED['chars'] // ATTACHED['data']:,} characters each)" if ATTACHED["data"] else "") + ".")
     say(line)
     if final and USE_PROXY and pages and job.by_type:
         top = sorted(job.by_type.items(), key=lambda kv: -kv[1])[:6]

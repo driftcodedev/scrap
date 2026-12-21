@@ -2508,8 +2508,8 @@ class Worker:
                     spec = ""
                 for key in found:
                     if spec:
+                        ATTACHED["spec"] += "spec" not in (EXTRAS.get(key) or {})  # (each read counted once)
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, spec=str(spec))
-                        ATTACHED["spec"] += 1
                     if len(EXTRAS) > 5000:
                         EXTRAS.pop(next(iter(EXTRAS)))
             if found and ATTACH_DATA and not t.get("warm"):
@@ -2518,9 +2518,10 @@ class Worker:
                         continue  # (a page with a spec link: its reads get that, not this)
                     data, sizes = await self.data_for(page, str(rec.get("cert") or ""))
                     if data:
+                        if "data" not in (EXTRAS.get(key) or {}):  # (each read counted once)
+                            ATTACHED["data"] += 1
+                            ATTACHED["chars"] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, data=data)
-                        ATTACHED["data"] += 1
-                        ATTACHED["chars"] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
                     if sum(sizes.values()) > ATTACH_MAX_BYTES and site not in self.job.too_big:
                         self.job.too_big.add(site)
                         say(f"Site {self.job.site_no(site)}: the data for a read came to {sum(sizes.values()):,} "
