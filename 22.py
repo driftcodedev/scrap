@@ -203,12 +203,29 @@ LANE_SECRET = os.environ.get("LANE_SECRET", "").strip()
 LANE_WAIT = int(env_num("LANE_WAIT_SECONDS", 25))  # how long address 1 may hold a request open
 LANE_RETRY_SECONDS = env_num("LANE_RETRY_SECONDS", 300.0)  # off: one single try this often
 LANE = {"off_until": 0.0, "state": "", "links": 0, "posted": 0, "lost": 0}
+LANE_BUSY_SECONDS = env_num("LANE_BUSY_SECONDS", 30.0)  # after "too many requests": the next try this much later
+LANE_POST_GAP_SECONDS = env_num("LANE_POST_GAP_SECONDS", 0.55)  # reads are posted no closer together than this
+LANE_POST_MAX_WAIT = env_num("LANE_POST_MAX_WAIT", 15.0)  # a read that waited longer isn't posted (GitHub has it)
+LANE_Q, LANE_LOCK = [], threading.Lock()  # the reads waiting to be posted: (name, bytes, when)
 LANE_KEYS = set()  # links that came over the lane and aren't in the list yet (their records stay out of the files)
 LANE_SEEN = set()  # every link that came over the lane in this show (the list's copy of it is never opened again)
 ATTACH = env_bool("ATTACH", False)  # extra keys from the page itself go into the read's file (new keys only)
 ATTACH_DATA = env_bool("ATTACH_DATA", False)  # the page's own data answer for its cert goes in as the key "data"
 ATTACH_MAX_BYTES = int(env_num("ATTACH_MAX_BYTES", 20000))  # a bigger answer is left out (and its size logged once)
 ATTACH_LOOK = env_bool("ATTACH_LOOK", False)
+# With a word here "data" is only {"links": [...]}: the page's links whose address holds this word and a digit (own-site
+# ones as path + query). A page without such a link gets no "data". Nothing else of the page goes into the read.
+ATTACH_LINK_WORD = os.environ.get("ATTACH_LINK_WORD", "").strip().lower()
+JS_LINKS = r"""(word) => {
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname), out = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    const p = u.pathname + u.search;
+    if (p.length <= 400 && p.toLowerCase().includes(word) && /[0-9]/.test(p))
+      out.push(two(u.hostname) === mine ? p : u.href);
+  }
+  return [...new Set(out)].slice(0, 10);
+}"""
 JS_DATA = r"""(cert) => {
   const NUM = /(?<![0-9])[0-9]{5,9}(?![0-9])/;
   const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
@@ -1513,7 +1530,7 @@ class Saver:
             if self.clock is not None:
                 self.clock.named(f[0], set(self.links.get(key, ())) | {link})
             if LANE["state"] == "on" and lane_set():
-                threading.Thread(target=lane_post, args=f, daemon=True).start()  # (first of all, and never waited for)
+                lane_queue(*f)  # (first of all, and never waited for)
             self.share.add([f])
 
     async def flush(self, force=False):
@@ -2238,7 +2255,7 @@ class Worker:
         ctx = self.browser.context
         if COUNT_BYTES:
             ctx.on("requestfinished", self.job.count_bytes)
-        if ATTACH_DATA or ATTACH_LOOK:
+        if (ATTACH_DATA and not ATTACH_LINK_WORD) or ATTACH_LOOK:
             ctx.on("response", self.keep_answer)
         self.cdp, self.blocking = [], False
         for p in ctx.pages:
@@ -2405,6 +2422,13 @@ class Worker:
     async def data_for(self, page, cert):
         """ATTACH_DATA: (the "data" key for the read on this page or None, the sizes of its parts). Nothing is asked
         of the site: it is what the page already holds."""
+        if ATTACH_LINK_WORD:
+            try:
+                links = await asyncio.wait_for(page.evaluate(JS_LINKS, ATTACH_LINK_WORD), 3)
+            except Exception:
+                links = []
+            links = [x for x in links if isinstance(x, str)]
+            return ({"links": links} if links else None), ({"links": len(json.dumps(links))} if links else {})
         answers = []
         for _, a in self.answers:
             if len(cert) >= 6 and cert in a and len(a) <= ATTACH_MAX_BYTES:
@@ -3691,13 +3715,42 @@ def lane_state(status):
             say("The direct lane is on: new links come straight from the app's side and each read is posted to it "
                 "the moment it is in. GitHub goes on as before.")
         return
-    LANE["off_until"] = time.time() + LANE_RETRY_SECONDS
+    LANE["off_until"] = time.time() + (LANE_BUSY_SECONDS if status == 429 else LANE_RETRY_SECONDS)
     why = {0: "no answer", 401: "it refused the secret", 404: "not there (yet)", 429: "it said too many requests"}.get(
         status, f"it answered {status}")
     if LANE["state"] != why:
         LANE["state"] = why
-        say(f"The direct lane is off ({why}) - GitHub alone for now; one single try every "
-            f"{LANE_RETRY_SECONDS:.0f} s finds out when it is back.")
+        say(f"The direct lane is off ({why}) - GitHub alone for now; one single try "
+            + (f"in {LANE_BUSY_SECONDS:.0f} s." if status == 429 else
+               f"every {LANE_RETRY_SECONDS:.0f} s finds out when it is back."))
+
+
+def lane_queue(name, data):
+    """Hands a finished read to the lane's poster, which posts them one after another."""
+    with LANE_LOCK:
+        LANE_Q.append((name, data, time.time()))
+        if not LANE.get("poster"):
+            LANE["poster"] = True
+            threading.Thread(target=lane_poster, daemon=True).start()
+
+
+def lane_poster():
+    """Posts the waiting reads in the order they came in, never closer together than LANE_POST_GAP_SECONDS (the app's
+    side takes two a second). A read that waited over LANE_POST_MAX_WAIT seconds isn't posted: GitHub has it by then."""
+    while True:
+        with LANE_LOCK:
+            if not LANE_Q:
+                LANE["poster"] = False
+                return
+            name, data, when = LANE_Q.pop(0)
+        if time.time() - when > LANE_POST_MAX_WAIT:
+            LANE["lost"] += 1
+            continue
+        began = time.time()
+        lane_post(name, data)
+        rest = LANE_POST_GAP_SECONDS - (time.time() - began)
+        if rest > 0:
+            time.sleep(rest)
 
 
 def lane_post(name, data):

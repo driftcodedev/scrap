@@ -116,9 +116,10 @@ env:
   SETTLE_AFTER: "10"
   LATE_WATCH_SECONDS: "15" # a read the extension still updates this long after it was taken is saved again
   ATTACH: "true"           # a read's file also gets the number from the page's spec link, as the new key "spec"
-  ATTACH_LOOK: "true"      # the log says what a warm-up page is made of (sizes and counts only)
-  ATTACH_DATA: "true"  # the page's own data answer for its cert goes into the read as the key "data"
-  ATTACH_MAX_BYTES: "20000"  # a bigger answer is left out, and the log says how big it was
+  ATTACH_LOOK: "false"     # (for tests: the log says what a warm-up page is made of, in sizes and counts only)
+  ATTACH_DATA: "true"  # a page without a spec link: the read gets the key "data"...
+  ATTACH_LINK_WORD: "population-report"  # ...which holds only the page's links whose address has this word in it
+  ATTACH_MAX_BYTES: "20000"
   SHARE_FIRST: "true"      # a read goes to scan-results' queue the moment it is in (not behind the inbox save)
   KEEP_FULL: "true"        # a page that drops a piece of its read again (its picture links, when a picture
                            # didn't load): the fuller read is the one saved, the emptier one never is

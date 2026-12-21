@@ -240,6 +240,9 @@ ATTACH_DATA = env_bool("ATTACH_DATA", False)
 ATTACH_MAX_BYTES = int(float(os.environ.get("ATTACH_MAX_BYTES", "") or 20000))
 EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
 ATTACHED = {"spec": 0, "data": 0, "chars": 0}  # how many reads got an extra key this run (for the log)
+# With a word in ATTACH_LINK_WORD "data" is only {"links": [...]}: the page's links whose address holds this word and a
+# digit (own-site ones as path + query). A page without such a link gets no "data".
+ATTACH_LINK_WORD = os.environ.get("ATTACH_LINK_WORD", "").strip().lower()
 JS_SPEC = r"""() => {
   for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
     const m = /\/spec\/[a-z0-9-]+\/(\d{1,12})(?:[\/?#]|$)/i.exec(a.getAttribute('href') || '');
@@ -272,6 +275,16 @@ JS_DATA = r"""(cert) => {
   }
   return {links: uniq(links).slice(0, 40), pictures: uniq(pictures).slice(0, 20),
           attributes: uniq(attributes).slice(0, 40), scripts: scripts.slice(0, 4)};
+}"""
+JS_LINKS = r"""(word) => {
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname), out = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    const p = u.pathname + u.search;
+    if (p.length <= 400 && p.toLowerCase().includes(word) && /[0-9]/.test(p))
+      out.push(two(u.hostname) === mine ? p : u.href);
+  }
+  return [...new Set(out)].slice(0, 10);
 }"""
 
 
@@ -1175,7 +1188,7 @@ class Worker:
         await self.browser.start()
         ctx = self.browser.context
         ctx.on("requestfinished", self.job.count_bytes)
-        if ATTACH and ATTACH_DATA:
+        if ATTACH and ATTACH_DATA and not ATTACH_LINK_WORD:
             ctx.on("response", self.keep_answer)
         self.cdp, self.blocking = [], False
         for p in ctx.pages:
@@ -1295,6 +1308,13 @@ class Worker:
     async def data_for(self, page, cert):
         """ATTACH_DATA: (the "data" key for the read on this page or None, the sizes of its parts). Nothing is asked
         of the site: it is what the page already holds."""
+        if ATTACH_LINK_WORD:
+            try:
+                links = await asyncio.wait_for(page.evaluate(JS_LINKS, ATTACH_LINK_WORD), 3)
+            except Exception:
+                links = []
+            links = [x for x in links if isinstance(x, str)]
+            return ({"links": links} if links else None), ({"links": len(json.dumps(links))} if links else {})
         answers = []
         for _, a in self.answers:
             if len(cert) >= 6 and cert in a and len(a) <= ATTACH_MAX_BYTES:
