@@ -323,7 +323,7 @@ SPEC_LEARN_PAGES = int(env_num("SPEC_LEARN_PAGES", 80))  # the places are learne
 SPEC_WAYS = {}  # (site, kind, name) -> [pages where it gave exactly the spec number, pages where it gave something else]
 SPEC_STATS = {"learned": 0, "link": 0, "elsewhere": 0, "none": 0}
 SPEC_SITES = set()  # sites where a spec link was seen (only their pages can be "without one")
-JS_SPEC_WAYS = r"""([spec, known]) => {
+JS_SPEC_WAYS = r"""([spec, known, plain]) => {
   // spec: the page's spec number ('' when it has no spec link). known: [[kind, name], ...] places to look at.
   // Returns [[kind, name, [the different numbers found there]], ...] - with a spec, also every place that holds it.
   const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
@@ -363,7 +363,27 @@ JS_SPEC_WAYS = r"""([spec, known]) => {
   if (spec) for (const [t, v] of links) if (v === spec && temps.size < 40) temps.add(t);
   for (const t of temps) put('link', t, null);
   for (const [t, v] of links) if (temps.has(t)) put('link', t, v);
-  return [...out.entries()].map(([k, v]) => { const i = k.indexOf('\u0001'); return [k.slice(0, i), k.slice(i + 1), [...v].slice(0, 6)]; });
+  const rows = [...out.entries()].map(([k, v]) => { const i = k.indexOf('\u0001'); return [k.slice(0, i), k.slice(i + 1), [...v].slice(0, 6)]; });
+  if (spec && plain) {  // (for a look: how often the number shows in the page, and what stands before it - words only)
+    const words = new Set(plain), one = () => new RegExp('(?<![0-9])' + spec + '(?![0-9])', 'g');
+    const count = t => (t.match(one()) || []).length;
+    let addr = 0, value = 0, other = 0, m; const seen = new Set(), re = one();
+    while ((m = re.exec(text))) {
+      const before = text.slice(Math.max(0, m.index - 40), m.index);
+      if (/\/spec\/[A-Za-z0-9-]+\/$/i.test(before)) addr++;
+      else if (/[A-Za-z0-9_]\\*"\s*:\s*\\*"?$/.test(before)) value++;
+      else {
+        other++;
+        if (seen.size < 6) seen.add(before.slice(-24).replace(/[0-9]+/g, 'N')
+          .replace(/[A-Za-z]+/g, w => words.has(w.toLowerCase()) ? w : '?' + w.length));
+      }
+    }
+    rows.push(['count', 'page', [String(count(document.documentElement.outerHTML))]], ['count', 'data', [String(count(text))]],
+              ['count', 'text', [String(count(document.body ? document.body.innerText : ''))]],
+              ['count', 'address', [String(addr)]], ['count', 'value', [String(value)]], ['count', 'other', [String(other)]]);
+    for (const c of seen) rows.push(['before', c, []]);
+  }
+  return rows;
 }"""
 PLAIN_WORDS = set("spec id ids number num no card cards item items set sets key code pop population report reports cert certs "
                   "value ref slug path url href link category type product sku uid guid price prices guide auction auctions "
@@ -383,6 +403,8 @@ def spec_learn(site, spec, found):
     SPEC_SITES.add(site)
     SPEC_STATS["learned"] += 1
     for kind, name, values in found:
+        if kind not in ("key", "link"):
+            continue
         way = SPEC_WAYS.setdefault((site, kind, name), [0, 0])
         if values == [spec]:
             way[0] += 1
@@ -2511,14 +2533,23 @@ class Worker:
             if spec:
                 if SPEC_STATS["learned"] < SPEC_LEARN_PAGES:
                     known = [[k, n] for (s, k, n) in SPEC_WAYS if s == site]
-                    spec_learn(site, spec, await asyncio.wait_for(page.evaluate(JS_SPEC_WAYS, [spec, known]), 3))
+                    found = await asyncio.wait_for(page.evaluate(
+                        JS_SPEC_WAYS, [spec, known, sorted(PLAIN_WORDS) if look else None]), 3)
+                    spec_learn(site, spec, found)
+                    if look:
+                        c = {n: v[0] for k, n, v in found if k == "count"}
+                        note = (f"the number shows {c.get('page')} times in the page, {c.get('text')} in the text on view, "
+                                f"{c.get('data')} in the page's own data ({c.get('address')} inside a spec address, "
+                                f"{c.get('value')} as a named value, {c.get('other')} otherwise"
+                                + "".join(f"; after [{n}]" for k, n, v in found if k == "before") + "); other places "
+                                f"that hold it: {sum(1 for k, n, v in found if k in ('key', 'link') and spec in v)}")
             elif site in SPEC_SITES or look:
                 for _ in range(240 if look else 0):  # (a look waits for the pages with a link to be learned from)
                     if spec_proven(site) or self.job.stop:
                         break
                     await asyncio.sleep(0.5)
                 ways = spec_proven(site)
-                found = await asyncio.wait_for(page.evaluate(JS_SPEC_WAYS, ["", ways]), 3) if ways else []
+                found = await asyncio.wait_for(page.evaluate(JS_SPEC_WAYS, ["", ways, None]), 3) if ways else []
                 spec = spec_from(site, found)
                 held = [v for _, _, v in found if v]
                 note = (f"{len(ways)} proven places looked at: {sum(1 for v in held if len(v) == 1)} hold one number, "
@@ -2531,7 +2562,7 @@ class Worker:
         if look and self.page_url not in self.job.looked:
             self.job.looked.add(self.page_url)
             say(f"Row {self.job.look_rows[self.page_url]} (site {self.job.site_no(site)}): a spec link on the page: "
-                f"{'yes' if link else 'no'}" + ("" if link else f"; the number from elsewhere on the page: "
+                f"{'yes' if link else 'no'}" + ((f" ({note})" if note else "") if link else f"; the number from elsewhere on the page: "
                                                f"{'found' if spec else 'not found'} ({note or 'no proven places yet'})") + ".")
         return spec
 
