@@ -74,7 +74,7 @@ def env_num(name, default):
 # and only for the speed settings named here.
 TUNABLE = ("BROWSERS", "PARTS", "BLOCK", "SETTLE_SECONDS", "SETTLE_FAST_SECONDS", "SETTLE_AFTER", "FAST_PAGE", "WARM",
            "POLL_SECONDS", "PAUSE_SECONDS", "LATE_WATCH_SECONDS", "DRILL_WAIT_SECONDS", "SHARE_PARALLEL", "HOP_FAST",
-           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "LOOK_ONLY", "DRILL_ROWS", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
+           "LIGHT", "COUNT_BYTES", "ATTACH", "ATTACH_DATA", "ATTACH_LOOK", "LOOK_ONLY", "DRILL_ROWS", "SPEC_LEARN", "SPEC_PROVE", "SHARE_FIRST", "KEEP_FULL", "PICTURE_STANDIN", "BROWSER_NICE", "UNFINISHED_GIVE_UP", "UNFINISHED_RELOAD_SECONDS", "READ_WAIT_SECONDS", "WATCH_HOT_EVERY", "WARM_AGAIN_MINUTES", "TROUBLE_PER_MINUTE",
            "TROUBLE_PAUSE_SECONDS", "WARM_OFF_MINUTES", "WARM_AT_ONCE", "WARM_GAP_SECONDS", "WARM_MAX_SECONDS",
            "LOOKUP_MAX_SECONDS", "PAGE_RETRY_SECONDS", "PAGE_ERROR_TRIES", "LATER_TRIES", "LATER_SECONDS",
            "START_GAP_SECONDS", "PAGE_TIMEOUT_SECONDS", "PROXY_REST_SECONDS", "DRILL_MAX_SECONDS", "SAVE_EVERY_SECONDS",
@@ -317,6 +317,88 @@ JS_WHERE = r"""(certs) => {
 }"""  # logs what a warm-up page is made of (sizes and counts, never content)
 EXTRAS = {}  # the extension's key of a read -> the extra keys for its file
 ATTACHED = {"spec": 0, "data": 0, "chars": 0}  # how many reads got an extra key this run (for the log)
+SPEC_LEARN = env_bool("SPEC_LEARN", False)
+SPEC_PROVE = max(1, int(env_num("SPEC_PROVE", 3)))  # a place counts after this many pages where it gave the number
+SPEC_LEARN_PAGES = int(env_num("SPEC_LEARN_PAGES", 80))  # the places are learned on this many pages of a run
+SPEC_WAYS = {}  # (site, kind, name) -> [pages where it gave exactly the spec number, pages where it gave something else]
+SPEC_STATS = {"learned": 0, "link": 0, "elsewhere": 0, "none": 0}
+SPEC_SITES = set()  # sites where a spec link was seen (only their pages can be "without one")
+JS_SPEC_WAYS = r"""([spec, known]) => {
+  // spec: the page's spec number ('' when it has no spec link). known: [[kind, name], ...] places to look at.
+  // Returns [[kind, name, [the different numbers found there]], ...] - with a spec, also every place that holds it.
+  const two = h => h.split('.').slice(-2).join('.'), mine = two(location.hostname);
+  let text = '';
+  for (const s of document.querySelectorAll('script:not([src])')) text += (s.textContent || '') + '\n';
+  const out = new Map();
+  const put = (kind, name, v) => {
+    const k = kind + '\u0001' + name;
+    if (!out.has(k)) out.set(k, new Set());
+    if (v !== null) out.get(k).add(v);
+  };
+  const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const TAIL = '\\\\*"\\s*:\\s*\\\\*"?';  // (the quotes may be escaped, as inside the page's own data)
+  const names = new Set(known.filter(w => w[0] === 'key').map(w => w[1]));
+  if (spec) {
+    const re = new RegExp('([A-Za-z_][A-Za-z0-9_]{1,40})' + TAIL + spec + '(?![0-9.])', 'g');
+    let m; while ((m = re.exec(text)) && names.size < 40) names.add(m[1]);
+  }
+  for (const name of names) {
+    put('key', name, null);
+    const re = new RegExp('(?<![A-Za-z0-9_])' + esc(name) + TAIL + '([0-9]{1,12})(?![0-9.])', 'g');
+    let m, n = 0; while ((m = re.exec(text)) && n++ < 500) put('key', name, m[1]);
+  }
+  const temps = new Set(known.filter(w => w[0] === 'link').map(w => w[1])), links = [];
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (x) { continue; }
+    if (two(u.hostname) !== mine) continue;
+    const p = u.pathname + u.search;
+    if (p.length > 300 || /\/spec\//i.test(p)) continue;
+    const runs = [...p.matchAll(/[0-9]+/g)];
+    for (const r of runs) {
+      let t = '', at = 0;
+      for (const q of runs) { t += p.slice(at, q.index) + (q.index === r.index ? '{S}' : '{N}'); at = q.index + q[0].length; }
+      links.push([t + p.slice(at), r[0]]);
+    }
+  }
+  if (spec) for (const [t, v] of links) if (v === spec && temps.size < 40) temps.add(t);
+  for (const t of temps) put('link', t, null);
+  for (const [t, v] of links) if (temps.has(t)) put('link', t, v);
+  return [...out.entries()].map(([k, v]) => { const i = k.indexOf('\u0001'); return [k.slice(0, i), k.slice(i + 1), [...v].slice(0, 6)]; });
+}"""
+PLAIN_WORDS = set("spec id ids number num no card cards item items set sets key code pop population report reports cert certs "
+                  "value ref slug path url href link category type product sku uid guid price prices guide auction auctions "
+                  "detail details registry search view page lookup info data name title grade year".split())
+
+
+def spec_mask(kind, name):
+    # a place's name for the log: everyday words stay as they are, any other word shows only how long it is
+    word = lambda w: w if w.lower() in PLAIN_WORDS else f"?{len(w)}"
+    if kind == "key":
+        return "value named " + " ".join(word(w) for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+", name))
+    return "link like " + re.sub(r"[{][SN][}]|[A-Za-z]+", lambda m: m.group(0) if m.group(0)[0] == "{" else word(m.group(0)), name)
+
+
+def spec_learn(site, spec, found):
+    # a page with a spec link: which other places gave exactly that number, which gave something else
+    SPEC_SITES.add(site)
+    SPEC_STATS["learned"] += 1
+    for kind, name, values in found:
+        way = SPEC_WAYS.setdefault((site, kind, name), [0, 0])
+        if values == [spec]:
+            way[0] += 1
+        elif values:
+            way[1] += 1  # (another number, or several different ones: not a place to trust)
+
+
+def spec_proven(site):
+    return [[k, n] for (s, k, n), (a, d) in SPEC_WAYS.items() if s == site and a >= SPEC_PROVE and d == 0]
+
+
+def spec_from(site, found):
+    # a page without a spec link: the number, when every proven place that holds anything holds one number, the same one
+    proven = {tuple(w) for w in spec_proven(site)}
+    got = [v for kind, name, v in found if (kind, name) in proven and v]
+    return got[0][0] if got and all(len(v) == 1 and v == got[0] for v in got) else ""
 JS_SPEC = r"""() => {
   for (const a of document.querySelectorAll('a[href*="/spec/"]')) {
     const m = /\/spec\/[a-z0-9-]+\/(\d{1,12})(?:[\/?#]|$)/i.exec(a.getAttribute('href') || '');
@@ -2420,6 +2502,39 @@ class Worker:
         except Exception:
             pass
 
+    async def spec_elsewhere(self, page, site, spec, warm):
+        """SPEC_LEARN: on a page with a spec link, notes where else in the page that number sits; on a page without
+        one, takes the number from the places that have proven themselves. Returns the page's spec number or ""."""
+        link, note = bool(spec), ""
+        look = self.page_url in self.job.look_rows
+        try:
+            if spec:
+                if SPEC_STATS["learned"] < SPEC_LEARN_PAGES:
+                    known = [[k, n] for (s, k, n) in SPEC_WAYS if s == site]
+                    spec_learn(site, spec, await asyncio.wait_for(page.evaluate(JS_SPEC_WAYS, [spec, known]), 3))
+            elif site in SPEC_SITES or look:
+                for _ in range(240 if look else 0):  # (a look waits for the pages with a link to be learned from)
+                    if spec_proven(site) or self.job.stop:
+                        break
+                    await asyncio.sleep(0.5)
+                ways = spec_proven(site)
+                found = await asyncio.wait_for(page.evaluate(JS_SPEC_WAYS, ["", ways]), 3) if ways else []
+                spec = spec_from(site, found)
+                held = [v for _, _, v in found if v]
+                note = (f"{len(ways)} proven places looked at: {sum(1 for v in held if len(v) == 1)} hold one number, "
+                        f"{sum(1 for v in held if len(v) > 1)} hold several, {len(ways) - len(held)} hold none"
+                        + ("" if spec or not held else "; they don't agree, so none is taken"))
+            if not warm and (link or site in SPEC_SITES):
+                SPEC_STATS["link" if link else "elsewhere" if spec else "none"] += 1
+        except Exception as e:
+            note = f"couldn't look ({type(e).__name__})"
+        if look and self.page_url not in self.job.looked:
+            self.job.looked.add(self.page_url)
+            say(f"Row {self.job.look_rows[self.page_url]} (site {self.job.site_no(site)}): a spec link on the page: "
+                f"{'yes' if link else 'no'}" + ("" if link else f"; the number from elsewhere on the page: "
+                                               f"{'found' if spec else 'not found'} ({note or 'no proven places yet'})") + ".")
+        return spec
+
     async def data_for(self, page, cert):
         """ATTACH_DATA: (the "data" key for the read on this page or None, the sizes of its parts). Nothing is asked
         of the site: it is what the page already holds."""
@@ -2526,12 +2641,14 @@ class Worker:
             if found and self.nav_go:
                 t["go"] = self.nav_go
                 asyncio.ensure_future(self.nav_times(page, t))  # (never holds the read up)
-            if found and ATTACH and not t.get("warm"):
+            if found and ATTACH and (SPEC_LEARN or not t.get("warm")):
                 try:
                     spec = await asyncio.wait_for(page.evaluate(JS_SPEC), 2)
                 except Exception:
                     spec = ""
-                for key in found:
+                if SPEC_LEARN:
+                    spec = await self.spec_elsewhere(page, site, str(spec or ""), bool(t.get("warm")))
+                for key in ([] if t.get("warm") else found):
                     if spec:
                         ATTACHED["spec"] += "spec" not in (EXTRAS.get(key) or {})  # (each read counted once)
                         EXTRAS[key] = dict(EXTRAS.get(key) or {}, spec=str(spec))
@@ -2552,7 +2669,7 @@ class Worker:
                         say(f"Site {self.job.site_no(site)}: the data for a read came to {sum(sizes.values()):,} "
                             f"characters (parts: {sizes}) - over the {ATTACH_MAX_BYTES:,} allowed, so the biggest "
                             f"parts were left out.")
-            if ATTACH_LOOK and t.get("warm") and site not in self.job.looked:
+            if ATTACH_LOOK and t.get("warm") and site not in self.job.looked and not self.job.look_rows:
                 self.job.looked.add(site)
                 try:
                     await asyncio.sleep(3)
@@ -3030,6 +3147,7 @@ class Job:
         self.vol_dropped = {}  # site -> pieces this run stopped waiting for (they stayed three reads in a row)
         self.kept_full = set()  # rows whose later, emptier read was left out
         self.looked = set()  # ATTACH_LOOK: sites whose page make-up is in the log
+        self.look_rows = {}  # LOOK_ONLY with DRILL_ROWS: link -> row of the pages to look at
         self.too_big = set()  # ATTACH_DATA: sites whose data answer is over the size allowed
         self.vol_saved = {}  # what of that is in the memo file
         self.pass_ok = {}  # site -> the oldest a browser's pass was (s) when a page there still opened without the check
@@ -3564,6 +3682,12 @@ def report(job, final=False):
     if job.saver.share.on:
         line += f" {job.saver.share.copied} copied to {share_name()}."
     say(line)
+    if final and SPEC_LEARN and (SPEC_WAYS or SPEC_STATS["none"]):
+        ways = sorted(SPEC_WAYS.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[:10]
+        say(f"Spec numbers: {SPEC_STATS['link']} from the page's spec link, {SPEC_STATS['elsewhere']} from elsewhere on "
+            f"the page, {SPEC_STATS['none']} pages had neither. Other places that held the number on the "
+            f"{SPEC_STATS['learned']} pages with a link that were looked at (gave exactly it / gave something else): "
+            + ("; ".join(f"{spec_mask(k, n)} ({a}/{d})" for (_, k, n), (a, d) in ways) or "none") + ".")
     if final and (SAVE_TOOK["inbox"] or SAVE_TOOK["share"]):
         took = []
         for name, k in (("the inbox repo", "inbox"), (share_name(), "share")):
@@ -4071,8 +4195,9 @@ async def run_drill(job, mine):
     if job.stop:
         return
     if LOOK_ONLY:  # the warm-up pages were the point: wait for the look at each site, then end
-        limit = time.time() + 90
-        while not job.stop and time.time() < limit and any(s not in job.looked for s, v in job.warm_links.items() if v):
+        limit = time.time() + (240 if job.look_rows else 90)
+        want = set(job.look_rows) or {s for s, v in job.warm_links.items() if v}
+        while not job.stop and time.time() < limit and not want <= job.looked:
             await asyncio.sleep(0.5)
         await asyncio.sleep(6)  # (the look itself takes a few seconds once a site is marked)
         say("Look only: the warm-up pages were looked at; no link is read again.")
@@ -4203,6 +4328,11 @@ async def open_links():
                 f"is gone ({UNFINISHED_MAX_SECONDS:.0f} s at most).")
     in_drill = {u for _, u in drill}
     job.note_warm([(r, u) for r, u in links if u not in in_drill], job.warm_memo)
+    if DRILL and WARM and LOOK_ONLY and DRILL_ROWS:  # a look at chosen rows: they are the warm-up pages themselves
+        job.warm_links = {}
+        for r, u in drill:
+            job.warm_links.setdefault(site_of(u), []).append(u)
+        job.look_rows = {u: r for r, u in drill}
     if DRILL and WARM:  # a site only the test's own links are on: the browsers warm up on those
         bare = {site_of(u) for _, u in drill} - {s for s, v in job.warm_links.items() if v}
         if bare:
