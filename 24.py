@@ -30,6 +30,7 @@ By hand:  python 11.py plan | open
 """
 
 import asyncio
+import base64
 import csv
 import hashlib
 import hmac
@@ -46,6 +47,7 @@ import tempfile
 import threading
 import time
 import traceback
+import zlib
 from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
@@ -218,6 +220,334 @@ STATUS_FILE = os.path.join(REPO, env("STATUS_FILE", "opened.csv"))  # progress; 
 CHALLENGE_TITLES = ("just a moment", "verify you are human", "attention required", "checking your browser")
 BLOCK_KINDS = {"challenge", "firewall", "fingerprint", "ip_ban", "rate_limit"}
 BLOCK_NAMES = {"challenge", "firewall", "fingerprint", "ip ban", "rate limit"}  # (as they're written in the progress)
+
+# ---------------- one signed-in account, at a careful pace (ACCOUNT_MODE) ----------------
+# The site knows the account, so what counts is how the account behaves: one browser on one address, one page at a
+# time, never faster than PAGE_EVERY_SECONDS, only in the night hours, a set number of pages a night, and a full stop
+# at the first sign the site minds. Nothing is tried twice in a night and no other address is ever used.
+ACCOUNT_MODE = env_bool("ACCOUNT_MODE", False)
+NIGHT_ZONE = env("NIGHT_ZONE", "America/New_York")
+NIGHT_HOURS = tuple(int(x) for x in re.findall(r"[0-9]+", env("NIGHT_HOURS", "20-7"))[:2])  # from 20:00 to 07:00
+NIGHT_START_SPREAD_MINUTES = env_num("NIGHT_START_SPREAD_MINUTES", 40.0)  # a night starts up to this long after
+#   the hour, at another minute each night
+NIGHT_PAGES = tuple(int(x) for x in re.findall(r"[0-9]+", env("NIGHT_PAGES", "925-950"))[:2])  # a night's pages: a
+#   number in this range, another one each night (the site's own limit is about 1,000 a day for an account)
+PAGE_EVERY_SECONDS = env_num("PAGE_EVERY_SECONDS", 15.0)  # never two pages closer together than this
+SLOW_START_PAGES = int(env_num("SLOW_START_PAGES", 10))  # the first pages of a session...
+SLOW_START_SECONDS = env_num("SLOW_START_SECONDS", 30.0)  # ...are this far apart
+PACE_JITTER_SECONDS = env_num("PACE_JITTER_SECONDS", 6.0)  # up to this much longer, at random (never shorter)
+STOP_REASONS = ("limit", "sign-in", "warning")  # a record's "reason": no more pages tonight
+DONE_REASONS = ("no-card",)  # a record's "reason": nothing there, and there won't be - the link is done
+BAD_IN_A_ROW = int(env_num("BAD_IN_A_ROW", 2))  # this many pages in a row with nothing read: no more pages tonight
+ALERT_STOPS = ("limit", "sign-in", "warning", "turned away", "nothing read")  # these end the run as failed, so that
+#   it gets noticed
+COUNT_FILE = env("COUNT_FILE", "")  # the nights' page counts, kept beside the shared progress (numbers only)
+TRY_PAGES = int(env_num("TRY_PAGES", 0))  # a trial started by hand: this many pages now, whatever the hour (they
+#   count towards the night's number like any others)
+SESSION_FOLDER = env("SESSION_FOLDER", "cl-session")  # in SHARE_REPO: each account's saved sign-in, as <account>.txt,
+#   locked with LINK_KEY - made by signing in by hand once (sign_in, below); nobody's password is kept anywhere
+SESSION_SAVE_PAGES = int(env_num("SESSION_SAVE_PAGES", 150))  # the sign-in is saved again this often, and at the end
+SIGNIN_HELPER = env("SIGNIN_HELPER", "27.py")  # (what messages call the way to sign in)
+SIGNIN_REAL_CHROME = env_bool("SIGNIN_REAL_CHROME", False)  # sign in with the Chrome on that computer instead
+NIGHT = {"id": "", "quota": 0, "pages": 0, "stopped": "", "session": ""}  # tonight, for this account
+NIGHTS = {}  # (night, account) -> [pages, why it stopped, the sign-in's mark]: what this run knows, for COUNT_FILE
+SESSION = {"state": None, "mark": ""}  # the account's sign-in in use, and the mark of its saved file
+SESSION_KEYS = []
+
+
+def night_number(night, what, lo, hi):
+    """A number from lo to hi that is the same whenever it's asked for that night and account (so a restart doesn't
+    pick another one), differs from night to night, and can't be worked out without the key."""
+    digest = hmac.new((LINK_KEY or "night").encode(), f"{what}|{night}|{PART}".encode(), hashlib.sha256).digest()
+    return lo + int.from_bytes(digest[:4], "big") % (hi - lo + 1)
+
+
+def night_now(now=None):
+    """(the night's name, True if pages may be opened at this hour). A night is named after the day it starts on in
+    NIGHT_ZONE; with hours 20-7, the small hours belong to the evening before."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(NIGHT_ZONE)
+    t = datetime.fromtimestamp(now if now is not None else time.time(), zone)
+    a, b = NIGHT_HOURS
+    if b - a >= 24:
+        return t.date().isoformat(), True
+    if a >= b:  # the hours run over midnight
+        day = t.date() - timedelta(days=1) if t.hour < b else t.date()
+        inside = t.hour >= a or t.hour < b
+    else:
+        day, inside = t.date(), a <= t.hour < b
+    night = day.isoformat()
+    if inside and NIGHT_START_SPREAD_MINUTES > 0:
+        start = datetime(day.year, day.month, day.day, a, tzinfo=zone)
+        inside = t >= start + timedelta(minutes=night_number(night, "start", 0, int(NIGHT_START_SPREAD_MINUTES)))
+    return night, inside
+
+
+def night_quota(night):
+    return night_number(night, "pages", min(NIGHT_PAGES), max(NIGHT_PAGES))
+
+
+def night_file():
+    return os.path.join(os.path.dirname(os.path.abspath(STATUS_FILE)), "night.json")
+
+
+def load_counts():
+    """COUNT_FILE: {(night, account): [pages, why it stopped, the sign-in's mark]}."""
+    rows = {}
+    if COUNT_FILE and os.path.isfile(COUNT_FILE):
+        with open(COUNT_FILE, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                try:
+                    rows[(r["night"], int(r["part"]))] = [int(r["pages"] or 0), r.get("stopped") or "",
+                                                          r.get("session") or ""]
+                except (KeyError, ValueError):
+                    pass
+    return rows
+
+
+def save_counts():
+    """What this run knows of the nights goes into COUNT_FILE (its own count wins unless the file's is larger; the
+    last 90 nights are kept)."""
+    if not COUNT_FILE or not NIGHTS:
+        return
+    rows = load_counts()
+    for k, mine in NIGHTS.items():
+        if k not in rows or mine[0] >= rows[k][0]:
+            rows[k] = list(mine)
+    with open(COUNT_FILE, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["night", "part", "pages", "stopped", "session"])
+        for (night, part), row in sorted(rows.items())[-90 * max(1, PARTS):]:
+            w.writerow([night, part] + row)
+
+
+def note_night():
+    """Tonight's count, kept on this machine after every page (so a crash can't lose more than the page in hand)."""
+    if not NIGHT["id"]:
+        return
+    NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"]]
+    try:
+        with open(night_file(), "w", encoding="utf-8") as f:
+            json.dump(dict(NIGHT, part=PART), f)
+    except OSError:
+        pass
+
+
+def recall_night():
+    """The night this machine last worked on, from its own note (for saving the count after the run)."""
+    try:
+        with open(night_file(), encoding="utf-8") as f:
+            local = json.load(f)
+        if local.get("id") and local.get("part") == PART:
+            NIGHT.update(id=local["id"], quota=int(local.get("quota") or 0), pages=int(local.get("pages") or 0),
+                         stopped=local.get("stopped") or "", session=local.get("session") or "")
+            NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"]]
+    except (OSError, ValueError):
+        pass
+
+
+def load_night():
+    """Sets NIGHT for the night it is now: its number of pages, how many are used, whether it was stopped.
+    Returns True if pages may be opened at this hour."""
+    night, inside = night_now()
+    pages, stopped, session = load_counts().get((night, PART), [0, "", ""])
+    known = NIGHTS.get((night, PART))
+    if known is None:
+        recall_night()
+        known = NIGHTS.get((night, PART))
+    if known is not None and known[0] >= pages:
+        pages, stopped, session = known
+    NIGHT.update(id=night, quota=night_quota(night), pages=pages, stopped=stopped, session=session)
+    return inside
+
+
+def last_signin_stop():
+    """(night, the sign-in's mark) of the last night this account ended on the site's sign-in page, or None."""
+    rows = load_counts()
+    rows.update({k: v for k, v in NIGHTS.items() if k not in rows or v[0] >= rows[k][0]})
+    mine = sorted((night, row) for (night, part), row in rows.items() if part == PART and row[1] == "sign-in")
+    return (mine[-1][0], mine[-1][1][2]) if mine else None
+
+
+def account_gate():
+    """ACCOUNT_MODE: "" if pages may be opened now, else why not. Leaves the account's saved sign-in in SESSION."""
+    inside = load_night()
+    if not inside and not TRY_PAGES:
+        return f"it's outside the night hours ({NIGHT_HOURS[0]}:00 to {NIGHT_HOURS[1]}:00, {NIGHT_ZONE})"
+    if NIGHT["pages"] >= NIGHT["quota"]:
+        return f"tonight's pages are done ({NIGHT['pages']})"
+    if NIGHT["stopped"] and NIGHT["stopped"] != "sign-in" and not TRY_PAGES:
+        return f"tonight's run was stopped ({NIGHT['stopped']}) and stays stopped until tomorrow night"
+    state, mark_, why = load_session()
+    if state is None:
+        return (f"account {PART} isn't signed in for this run ({why}). Sign in with {SIGNIN_HELPER} on the Mac; "
+                "the next run picks it up")
+    dead = last_signin_stop()
+    if dead and dead[1] == mark_:
+        return (f"account {PART}'s saved sign-in stopped working (the night of {dead[0]}). Sign in again with "
+                f"{SIGNIN_HELPER} on the Mac; the next run picks it up")
+    if NIGHT["stopped"]:  # signed in again since (or a trial by hand): tonight carries on
+        NIGHT["stopped"] = ""
+        note_night()
+    SESSION.update(state=state, mark=mark_)
+    return ""
+
+
+# ---- the account's saved sign-in ----
+def session_keys():
+    if not SESSION_KEYS:
+        master = hashlib.pbkdf2_hmac("sha256", LINK_KEY.encode("utf-8"), b"cl-session|v1", 200000, 32)
+        SESSION_KEYS.extend((hmac.new(master, b"lock", hashlib.sha256).digest(),
+                             hmac.new(master, b"seal", hashlib.sha256).digest()))
+    return SESSION_KEYS
+
+
+def session_stream(key, nonce, n):
+    return b"".join(hmac.new(key, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest() for i in range(n // 32 + 1))
+
+
+def lock_session(state):
+    """The sign-in as text nobody can read or alter without LINK_KEY (scrambled, then sealed)."""
+    lock, seal_ = session_keys()
+    data = zlib.compress(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9)
+    data += os.urandom(-len(data) % 1024)  # (zlib ignores what follows its end; this hides the exact size)
+    nonce = os.urandom(16)
+    body = bytes(a ^ b for a, b in zip(data, session_stream(lock, nonce, len(data))))
+    raw = b"CLS1" + nonce + hmac.new(seal_, b"CLS1" + nonce + body, hashlib.sha256).digest() + body
+    text = base64.b64encode(raw).decode("ascii")
+    return "\n".join(text[i:i + 76] for i in range(0, len(text), 76)) + "\n"
+
+
+def unlock_session(text):
+    """The sign-in lock_session() locked (None if it wasn't locked with this LINK_KEY, or was altered)."""
+    try:
+        raw = base64.b64decode("".join(str(text).split()), validate=True)
+        lock, seal_ = session_keys()
+        head, nonce, tag, body = raw[:4], raw[4:20], raw[20:52], raw[52:]
+        if not LINK_KEY or head != b"CLS1" or not hmac.compare_digest(
+                tag, hmac.new(seal_, head + nonce + body, hashlib.sha256).digest()):
+            return None
+        data = bytes(a ^ b for a, b in zip(body, session_stream(lock, nonce, len(body))))
+        state = json.loads(zlib.decompressobj().decompress(data).decode("utf-8"))
+        return state if isinstance(state, dict) else None
+    except Exception:
+        return None
+
+
+def session_mark(text):
+    return hashlib.sha256("".join(str(text).split()).encode("ascii", "ignore")).hexdigest()[:10]
+
+
+def load_session():
+    """(the account's saved sign-in, the mark of its file, "") - or (None, "", why there's none to use)."""
+    if not LINK_KEY:
+        return None, "", "the SCAN_SCRAMBLE_KEY secret isn't set"
+    if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
+        return None, "", f"{SHARE_KEY_WHERE} isn't set"
+    name = f"{SESSION_FOLDER}/{PART}.txt"
+    try:
+        with SHARE_LOCK:
+            share_open()
+            rc, out = share_git(["fetch", "-q", "--depth", "1", "origin", f"+{SHARE_REF}:{SHARE_TIP}"])
+            if rc != 0 and "couldn't find remote ref" not in out.lower():
+                return None, "", f"couldn't look in {share_name()} ({out.strip()[:100]})"
+            base = share_open()
+            rc, out = share_git(["ls-tree", "--name-only", base, name]) if base else (0, "")
+            if rc != 0 or name not in out.split("\n"):
+                return None, "", "no sign-in is saved for it yet"
+            rc, out = share_git(["cat-file", "-p", f"{base}:{name}"])  # (downloads that one file)
+            if rc != 0:  # asked for by its id instead, then read
+                rc, blob = share_git(["rev-parse", f"{base}:{name}"])
+                if rc == 0:
+                    share_git(["fetch", "-q", "origin", blob.strip()])
+                    rc, out = share_git(["cat-file", "-p", blob.strip()])
+    except ShareRefused as e:
+        return None, "", str(e)
+    except Exception as e:
+        return None, "", f"couldn't look in {share_name()} ({short(e)})"
+    if rc != 0:
+        return None, "", "its saved sign-in couldn't be downloaded"
+    state = unlock_session(out)
+    if state is None:
+        return None, "", "its saved sign-in can't be unlocked with this SCAN_SCRAMBLE_KEY"
+    return state, session_mark(out), ""
+
+
+def site_base(url):
+    """The site a page belongs to: its registered name, without www or other prefixes."""
+    host = (urlparse(url).hostname or "").lower()
+    try:
+        from tld import get_fld
+        found = get_fld(url, fail_silently=True)
+        if found:
+            return found.lower()
+    except Exception:
+        pass
+    parts = host.split(".")
+    return ".".join(parts[-2:]) if len(parts) > 2 and not parts[-1].isdigit() else host
+
+
+def trim_session(state, sites):
+    """Only the cookies and storage of `sites` - nothing of any other site the browser has been to."""
+    def mine(host):
+        host = (host or "").lstrip(".").lower()
+        return any(host == s or host.endswith("." + s) for s in sites)
+
+    return {"cookies": [c for c in (state.get("cookies") or []) if mine(c.get("domain"))],
+            "origins": [o for o in (state.get("origins") or []) if mine(urlparse(o.get("origin") or "").hostname)]}
+
+
+def same_session(a, b):
+    def canon(s):
+        return json.dumps([sorted(s.get("cookies") or [], key=lambda c: (c.get("domain"), c.get("path"), c.get("name"))),
+                           sorted(s.get("origins") or [], key=lambda o: o.get("origin") or "")], sort_keys=True)
+
+    return canon(a) == canon(b)
+
+
+async def keep_session(worker, job):
+    """The browser's sign-in as it is now is saved (locked) for the next night, if it changed since it was saved."""
+    old = SESSION["state"]
+    if not old or worker.browser is None:
+        return
+    try:
+        now = await worker.take_session()
+    except Exception as e:
+        say(f"Couldn't take the browser's sign-in for safekeeping ({short(e)}); the last saved one stays.")
+        return
+    if not (now["cookies"] or now["origins"]) or same_session(now, old):
+        return  # (never an empty one over a good one)
+    new = dict(old, cookies=now["cookies"], origins=now["origins"],
+               saved=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    text = lock_session(new)
+    try:
+        await asyncio.to_thread(share_save, [(f"{PART}.txt", text.encode("ascii"))], SESSION_FOLDER)
+    except Exception as e:
+        say(f"Couldn't save the sign-in for the next night ({short(e)}); the last saved one stays.")
+        return
+    SESSION.update(state=new, mark=session_mark(text))
+
+
+def sort_records(reads, late=False):
+    """ACCOUNT_MODE: what the extension left for a page -> (records worth saving, was the card read, the reason to
+    stop for the night or "", the reasons seen). A read has "status": "read" (also under a warning); "no-card" is
+    saved too, as the answer for that link; the rest ("nothing" with any other reason) is not saved.
+    late = records that turned up after their own page's turn: only reads are kept, and only the daily limit counts
+    as a reason to stop (anything else is said again by the next page, if it's still so)."""
+    keep, read, reasons = {}, False, []
+    for key, rec in (reads or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        reason, status = str(rec.get("reason") or ""), str(rec.get("status") or "")
+        if reason:
+            reasons.append(reason)
+        if status == "read" or (not status and not reason):
+            keep[key], read = rec, True
+        elif reason in DONE_REASONS and not late:
+            keep[key] = rec
+    halt = next((r for r in (("limit",) if late else STOP_REASONS) if r in reasons), "")
+    return keep, read, halt, reasons
 TRACKERS = {
     "google-analytics.com", "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
     "googleadservices.com", "adservice.google.com", "connect.facebook.net", "facebook.net", "hotjar.com",
@@ -511,6 +841,9 @@ def push_shared_status(records):
             merged = merge_status(load_status(SHARED_STATUS), records)
             save_status(merged, SHARED_STATUS)
             git(["add", name], cwd=folder)
+            if ACCOUNT_MODE and COUNT_FILE:
+                save_counts()
+                git(["add", os.path.basename(COUNT_FILE)], cwd=folder)
             if git(["diff", "--cached", "--quiet"], cwd=folder)[0] == 0:
                 return True  # nothing new
             done = sum(1 for r in merged.values() if r["status"] in ("saved", "not found"))
@@ -578,6 +911,12 @@ def plan(quiet=False):
     todo = [(r, u) for r, u in mine if not is_done(status.get(key_of(u)))]
     if NEWEST_FIRST:
         todo.reverse()
+    if ACCOUNT_MODE and todo:
+        why = account_gate()
+        if why:
+            if not quiet:
+                say(f"{len(links):,} links, {len(todo):,} to go - but nothing is opened now: {why}.")
+            return [], links, status
     if not quiet:
         share = f" (this machine's share: part {PART} of {PARTS}, {len(mine):,} links)" if PARTS > 1 else ""
         say(f"{len(links):,} links{share}: {len(mine) - len(todo):,} done, {len(todo):,} to go"
@@ -815,8 +1154,9 @@ def share_entry(base, entries):
     return out.strip()
 
 
-def share_save(files):
-    """Adds the files [(name, bytes)] to SHARE_FOLDER in SHARE_REPO, as one entry in place of the old one."""
+def share_save(files, folder=None):
+    """Adds the files [(name, bytes)] to SHARE_FOLDER (or `folder`) in SHARE_REPO, as one entry in place of the old
+    one."""
     if not files:
         return
     with SHARE_LOCK:
@@ -834,7 +1174,7 @@ def share_save(files):
         blobs = out.split()
         if rc != 0 or len(blobs) != len(files):
             raise RuntimeError(out.strip()[:150] or "couldn't store the files")
-        entries = "".join(f"100644 {b}\t{SHARE_FOLDER}/{name}\n" for b, (name, _) in zip(blobs, files))
+        entries = "".join(f"100644 {b}\t{folder or SHARE_FOLDER}/{name}\n" for b, (name, _) in zip(blobs, files))
         for attempt in range(8):
             base = share_open()
             new = share_entry(base, entries)
@@ -1216,6 +1556,8 @@ class Worker:
             else:
                 raise Stop(f"The extension didn't load in the browser ({short(e)}). Check that its folder in this repo "
                            "is the whole extension, with manifest.json at its top.")
+        if ACCOUNT_MODE and SESSION["state"]:
+            await self.use_session()
 
     async def attach(self, page):
         try:
@@ -1442,6 +1784,61 @@ class Worker:
         if kind is None and not reads and says_limited(page):
             kind = "rate_limit"
         return kind, reads
+
+    async def drop_strays(self):
+        """Forgets whatever the extension noted that isn't a list page's (the blank pages storage is read through)."""
+        try:
+            stray = await self.reads()
+            if stray:
+                await self.forget(stray)
+        except Exception:
+            pass
+
+    async def use_session(self):
+        """ACCOUNT_MODE: the account's saved sign-in goes into this browser (the site isn't asked anything for it)."""
+        s = SESSION["state"]
+        await asyncio.wait_for(self.browser.context.set_storage_state(
+            {"cookies": s.get("cookies") or [], "origins": s.get("origins") or []}), 120)
+        await self.drop_strays()
+
+    async def take_session(self):
+        """ACCOUNT_MODE: this browser's sign-in as it is now - the site's own cookies and storage, nothing else."""
+        state = await asyncio.wait_for(self.browser.context.storage_state(indexed_db=True), 120)
+        await self.drop_strays()
+        return trim_session(state, SESSION["state"].get("sites") or [])
+
+    async def lookup_once(self, row, url):
+        """ACCOUNT_MODE: one visit of one page - no second try, no other address. (status, reads, late reads): status
+        None = the page opened; late reads are ones that arrived after their own page's turn."""
+        if self.browser is None:
+            await self.open()
+        late = {}
+        try:
+            late = await self.reads()
+            if late:
+                await self.forget(late)
+        except Exception:
+            late = {}
+        NIGHT["pages"] += 1  # (every page opened counts, whatever comes of it)
+        note_night()
+        try:
+            kind, reads = await self.visit(url, False, 1)
+        except Exception as e:
+            failure = next((f for f in PAGE_FAILURES if f in str(e)), None)
+            self.last_problem = ("it took too long" if failure == "Timeout"
+                                 else failure[4:].replace("_", " ").lower() if failure else short(e))
+            if not failure and not self.job.stop:
+                try:
+                    await self.open()  # the browser itself broke: a fresh one for the next page (this one isn't retried)
+                except Exception:
+                    pass
+            return ("page_error" if failure else "stopped" if self.job.stop else "error"), {}, late
+        if reads:
+            try:
+                await self.forget(reads)
+            except Exception:
+                pass
+        return kind, reads, late
 
     async def lookup(self, row, url, patience=1):
         """(status, reads). status None = read by the extension. patience 2 = wait twice as long for the read."""
@@ -1762,6 +2159,120 @@ async def worker_loop(worker, job):
         await asyncio.sleep(random.uniform(*PAUSE_SECONDS))
 
 
+async def account_loop(worker, job):
+    """ACCOUNT_MODE: the night's pages for one signed-in account - one at a time, at the set pace, inside the night
+    hours, up to the night's number, and not one more after the site shows a limit, a sign-in page or a warning."""
+    seen = {"good": 0}
+    try:
+        await account_pages(worker, job, seen)
+    finally:
+        if seen["good"] and NIGHT["stopped"] != "sign-in":  # (never a signed-out browser's state over a good one)
+            await keep_session(worker, job)
+        note_night()
+
+
+async def account_pages(worker, job, seen):
+    bad, session, last_start = 0, 0, 0.0
+
+    def halt(word, text):
+        job.stop = True
+        NIGHT["stopped"] = NIGHT["stopped"] or word
+        if word == "sign-in":
+            NIGHT["session"] = SESSION["mark"]
+        note_night()
+        say(f"{text} No more pages tonight.")
+
+    def keep(records, url):
+        if records:
+            job.saver.add(records, url)
+
+    while not job.stop:
+        if time.time() > job.deadline:
+            job.out_of_time = True
+            return
+        night, inside = night_now()
+        if night != NIGHT["id"] or not (inside or TRY_PAGES):
+            say("The night hours are over - the rest waits for tonight.")
+            return
+        if NIGHT["pages"] >= NIGHT["quota"]:
+            say(f"Tonight's pages are done ({NIGHT['pages']}) - the rest waits for tomorrow night.")
+            return
+        if TRY_PAGES and session >= TRY_PAGES:
+            say(f"The trial's {session} pages are done.")
+            return
+        item, wait = job.take()
+        if item is None:
+            if wait is None:
+                return  # the list is done
+            await asyncio.sleep(min(5, max(0.1, wait)))
+            continue
+        gap = (SLOW_START_SECONDS if session < SLOW_START_PAGES else PAGE_EVERY_SECONDS) + random.uniform(0, PACE_JITTER_SECONDS)
+        while time.time() < last_start + gap and not job.stop:
+            await asyncio.sleep(0.25)
+        if job.stop:
+            job.todo.insert(0, item)
+            return
+        row, url = item
+        job.taken, session, last_start = job.taken + 1, session + 1, time.time()
+        try:
+            kind, reads, late = await worker.lookup_once(row, url)
+        except Stop:
+            raise
+        except Exception as e:
+            kind, reads, late = "error", {}, {}
+            say(f"Row {row}: {short(e)}")
+        if kind == "stopped":
+            return
+        late_keep, _, late_halt, _ = sort_records(late, late=True)
+        keep(late_keep, "")
+        records, read, stop_reason, reasons = sort_records(reads)
+        stop_reason = stop_reason or late_halt
+        if read or records:  # the card was read, or the page said for good that there is none
+            job.stats["read" if read else "not found"] += 1
+            seen["good"] += 1 if read else 0
+            mark(job, row, url, "read", count_try=False)  # counted once it's saved
+            keep(records, url)
+            say(f"Row {row}: " + ("read by the extension" if read else "no card there (noted)")
+                + (" - under a warning from the site" if read and stop_reason == "warning" else "") + ".")
+            if FAST_SAVE:
+                job.saver.soon(job)
+            else:
+                await job.saver.flush()
+        elif stop_reason:
+            pass  # (the link keeps its place and uses no try: it wasn't the link's fault)
+        elif kind in BLOCK_KINDS:
+            job.stats["blocked"] += 1
+        elif kind == "not_found":
+            job.stats["not found"] += 1
+            mark(job, row, url, status_name(kind))
+            say(f"Row {row}: the site has no such page.")
+        else:
+            job.stats["no read"] += 1
+            mark(job, row, url, "no read")
+            why = (", ".join(sorted(set(reasons))) if reasons else
+                   f"the page didn't load ({worker.last_problem})" if kind in ("page_error", "error") else
+                   f"the site answered with an error ({worker.last_status})" if kind == "site_error" else
+                   "the extension left nothing")
+            say(f"Row {row}: nothing read ({why}) - it gets another turn on a later night.")
+        if stop_reason:
+            halt(stop_reason, {"limit": "The site says the account's daily limit is reached.",
+                               "sign-in": "The site showed its sign-in page: the account isn't signed in here.",
+                               "warning": "The site showed a warning."}[stop_reason])
+            return
+        if kind in BLOCK_KINDS and not read:
+            halt("turned away", f"Row {row}: the site turned the address away ({status_name(kind)}).")
+            return
+        bad = 0 if read else bad + 1
+        if bad >= BAD_IN_A_ROW:
+            halt("nothing read", f"{bad} pages in a row with nothing read.")
+            return
+        if seen["good"] and session % SESSION_SAVE_PAGES == 0:
+            await keep_session(worker, job)
+        if job.taken % 25 == 0:
+            report(job)
+            say(f"Tonight so far: {NIGHT['pages']} pages.")
+
+
 def report(job, final=False):
     s = job.stats
     mins = (time.time() - job.started) / 60
@@ -1944,7 +2455,7 @@ async def open_links():
     count = max(1, min(BROWSERS, BROWSERS if WATCH_MINUTES > 0 else want, len(job.ports.free) if USE_PROXY else BROWSERS))
     workers = [Worker(i + 1, job) for i in range(count)]
     say(f"Starting {count} browser(s) with the extension" + (" through Decodo." if USE_PROXY else " without a proxy."))
-    tasks = [asyncio.create_task(worker_loop(w, job)) for w in workers]
+    tasks = [asyncio.create_task((account_loop if ACCOUNT_MODE else worker_loop)(w, job)) for w in workers]
     watcher = asyncio.create_task(watch_list(job)) if WATCH_MINUTES > 0 else None
     sharer = asyncio.create_task(keep_sharing_status(job)) if SHARED_STATUS else None
     if watcher:
@@ -1969,6 +2480,8 @@ async def open_links():
             try:
                 if w.ext is not None:
                     last = await w.reads()
+                    if ACCOUNT_MODE:
+                        last = sort_records(last, late=True)[0]
                     if last:
                         job.saver.add(last, "")
             except Exception:
@@ -2002,6 +2515,14 @@ async def open_links():
         if SHARED_STATUS:
             await asyncio.to_thread(push_shared_status, {k: dict(r) for k, r in status.items()})
         line = report(job, final=True)
+        if ACCOUNT_MODE:
+            say(f"Tonight ({NIGHT['id']}): {NIGHT['pages']} of {NIGHT['quota']} pages opened"
+                + (f"; stopped for the night: {NIGHT['stopped']}." if NIGHT["stopped"] else "."))
+            if NIGHT["stopped"] in ALERT_STOPS:  # (a failed run gets noticed)
+                job.problem = job.problem or (f"Stopped for the night after {NIGHT['pages']} pages: "
+                                              f"{NIGHT['stopped']}. Nothing more is opened until tomorrow night"
+                                              + (f", and not before account {PART} is signed in again with "
+                                                 f"{SIGNIN_HELPER} on the Mac." if NIGHT["stopped"] == "sign-in" else "."))
         if unsaved:
             say(f"{unsaved} read(s) couldn't be saved; those links get opened again next run.")
         if job.out_of_time:
@@ -2017,6 +2538,147 @@ async def open_links():
     if job.problem:
         raise Stop(job.problem)
     return job
+
+
+SIGNIN_PAGE = """<html><head><title>Sign in - account {n}</title></head>
+<body style="font: 18px/1.5 -apple-system, Helvetica, sans-serif; max-width: 34em; margin: 4em auto; color: #222">
+<h2>Account {n}</h2>
+<p>1. In this tab, type the site's address in the bar at the top and sign in to <b>account {n}</b> the way you always do.</p>
+<p>2. When you can see you're signed in, leave this window open, go back to VS Code and press Return there.</p>
+<p>Keep to this one site in this window, and don't sign out afterwards (signing out ends the saved sign-in too).</p>
+</body></html>"""
+
+
+def key_matches(sealed):
+    """True or False: LINK_KEY is (isn't) the key a note sealed by the scan run was made with. None if the note
+    can't be used to tell."""
+    try:
+        raw = base64.b64decode("".join(str(sealed).split()), validate=True)
+        if len(raw) < 48 + 512:
+            return None
+        key = hashlib.sha256(b"seal|" + LINK_KEY.encode("utf-8")).digest()
+        return hmac.compare_digest(raw[16:48], hmac.new(key, raw[:16] + raw[48:], hashlib.sha256).digest())
+    except Exception:
+        return None
+
+
+async def sign_in():
+    """Run by 27.py on your Mac: opens a browser window on the account's own address for you to sign in by hand.
+    When you say so, the signed-in session - that site's cookies and storage, nothing else - is saved, locked with
+    SCAN_SCRAMBLE_KEY, for the cloud run to use. Nothing of it is shown, logged or left on the Mac, and no password
+    is ever seen by this program."""
+    from scrapling.fetchers import AsyncStealthySession, FetcherSession
+
+    if not LINK_KEY:
+        raise Stop("The scramble key is missing, so the sign-in couldn't be locked. Nothing was opened.")
+    if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
+        raise Stop(f"{SHARE_KEY_WHERE[0].upper() + SHARE_KEY_WHERE[1:]} is missing, so there's nowhere to save the "
+                   "sign-in. Nothing was opened.")
+    if USE_PROXY and not PASSWORD:
+        raise Stop("The proxy password is missing. Nothing was opened.")
+    note_file = os.environ.get("KEY_CHECK_FILE", "")
+    if note_file and os.path.isfile(note_file):
+        with open(note_file, encoding="utf-8", errors="replace") as f:
+            if key_matches(f.read()) is False:
+                raise Stop("The scramble key here isn't the same text as the SCAN_SCRAMBLE_KEY secret in scrap, so "
+                           "the cloud run couldn't unlock a sign-in saved with it. Nothing was opened.")
+    rc, out = git(["ls-remote", "-q", share_url(), "HEAD"], timeout=60)
+    if rc != 0:
+        if SHARE_AUTH.search(out):
+            raise Stop(f"GitHub turned down {SHARE_KEY_WHERE}: it's wrong, expired, or can't write to {share_name()}. "
+                       "Nothing was opened.")
+        raise Stop(f"Couldn't reach GitHub ({out.strip()[:120]}). Check the internet connection and try again.")
+    port = sorted(Ports(PROXY_PORTS).free)[0] if USE_PROXY else None
+    zone = None
+    if USE_PROXY:
+        proxy = f"http://{quote(PROXY_USER, safe='')}:{quote(PASSWORD, safe='')}@{PROXY_HOST}:{port}"
+        try:
+            async with FetcherSession(retries=1, timeout=30, proxy=proxy) as s:
+                r = await s.get(IP_CHECK_URL)
+            if r.status == 407:
+                raise Stop(PROXY_LOGIN_REFUSED)
+            info = json.loads((r.body or b"{}").decode("utf-8", "ignore"))
+            zone = (info.get("city") or {}).get("time_zone") or info.get("time_zone") or info.get("timezone")
+        except Stop:
+            raise
+        except Exception as e:
+            if "407" in str(e):
+                raise Stop(PROXY_LOGIN_REFUSED)
+            raise Stop(f"Couldn't get through account {PART}'s address ({short(e)}). Check the internet connection "
+                       "and try again. Nothing was opened.")
+    profile = os.path.join(WORK, f"sign-in-{PART}")
+    shutil.rmtree(profile, ignore_errors=True)
+    options = dict(headless=HEADLESS, real_chrome=SIGNIN_REAL_CHROME, solve_cloudflare=False, hide_canvas=True,
+                   block_webrtc=True, timeout=60000, user_data_dir=profile)
+    if zone and MATCH_TIMEZONE:
+        options["timezone_id"] = zone
+    if USE_PROXY:
+        options["proxy"] = {"server": f"http://{PROXY_HOST}:{port}", "username": PROXY_USER, "password": PASSWORD}
+    browser = AsyncStealthySession(**options)
+    await browser.start()
+    saved = False
+    try:
+        ctx = browser.context
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        try:
+            await page.set_content(SIGNIN_PAGE.replace("{n}", str(PART)))
+        except Exception:
+            pass
+        say(f"A browser window is open on account {PART}'s own address. In it, go to the site and sign in to account "
+            f"{PART} the way you always do.")
+        auto, tries = os.environ.get("SIGNIN_AUTO", ""), 0
+        while True:
+            tries += 1
+            if auto:  # (for testing only: goes to a page itself instead of waiting for a person)
+                if tries > 1:
+                    raise Stop("The test page left no sign-in.")
+                await page.goto(auto, timeout=30000)
+                await page.wait_for_timeout(2500)
+                answer = ""
+            else:
+                try:
+                    answer = await asyncio.to_thread(
+                        input, "\nWhen you're signed in, press Return here (or type q and Return to cancel): ")
+                except EOFError:
+                    raise Stop("This needs a terminal to wait for you in. In VS Code, run it with the triangle "
+                               "(Run Python File).")
+            if answer.strip().lower() in ("q", "quit", "cancel"):
+                say("Cancelled.")
+                return False
+            sites = sorted({site_base(p.url) for p in ctx.pages if p.url.startswith(("http://", "https://"))} - {""})
+            if not sites:
+                say("No site is open in the window yet. Go to the site there and sign in, then press Return here.")
+                continue
+            if len(sites) > 1:
+                say("More than one site is open in the window. Close the other tabs so only the site you signed in "
+                    "to is left, then press Return here.")
+                continue
+            state = trim_session(await asyncio.wait_for(ctx.storage_state(indexed_db=True), 120), sites)
+            if not (state["cookies"] or state["origins"]):
+                say("The site hasn't kept anything in this window yet, so there's no sign-in to save. Make sure "
+                    "you're signed in, then press Return here.")
+                continue
+            break
+        state.update(v=1, account=PART, sites=sites, saved=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        text = lock_session(state)
+        if unlock_session(text) is None:
+            raise Stop("The sign-in couldn't be locked properly, so it wasn't saved. Try again.")
+        await asyncio.to_thread(share_save, [(f"{PART}.txt", text.encode("ascii"))], SESSION_FOLDER)
+        saved = True
+        say(f"Saved: account {PART}'s sign-in ({len(state['cookies'])} cookies, {len(state['origins'])} storage "
+            f"area(s) of that one site), locked, in {share_name()}. The cloud run uses it from its next start.")
+        say("You can leave the rest to it: the window closes now. Don't sign out of the site; just stop using this "
+            "account in any other browser while the cloud run has it.")
+        return True
+    finally:
+        try:
+            await browser.close()
+        except Exception:
+            pass
+        shutil.rmtree(profile, ignore_errors=True)  # nothing of the sign-in stays on this computer...
+        shutil.rmtree(SHARE_COPY, ignore_errors=True)  # ...nor the working copy it was saved through
+        if not saved:
+            say("Nothing was saved.")
 
 
 def setup_logging():
@@ -2045,12 +2707,21 @@ def refresh_progress():
 
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
-    if what not in ("plan", "open", "save"):
-        sys.exit("Use: python 11.py plan | open | save")
+    if what not in ("plan", "open", "save", "signin"):
+        sys.exit("Use: python 24.py plan | open | save | signin")
+    if what == "signin":
+        try:
+            setup_logging()
+            sys.exit(0 if asyncio.run(sign_in()) else 1)
+        except Stop as e:
+            say(str(e))
+            sys.exit(1)
     if not os.path.isdir(REPO):
         sys.exit(f"Can't find the results repo folder ({REPO}).")
     refresh_progress()
     try:
+        if ACCOUNT_MODE and what == "save":
+            recall_night()
         if what == "save":  # SHARED_STATUS: this machine's progress into the shared file (after the run, to be sure)
             if push_shared_status(load_status()):
                 say("Progress saved.")
