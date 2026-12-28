@@ -2548,7 +2548,7 @@ async def open_links():
 
 
 SIGNIN_PAGE = """<html><head><title>Sign in - account {n}</title></head>
-<body style="font: 18px/1.5 -apple-system, Helvetica, sans-serif; max-width: 34em; margin: 4em auto; color: #222">
+<body style="font: 18px/1.5 -apple-system, Helvetica, sans-serif; max-width: 34em; margin: 0 auto; padding: 4em 1em; color: #111; background: #fff">
 <h2>Account {n}</h2>
 <p>1. In this tab, type the site's address in the bar at the top and sign in to <b>account {n}</b> the way you always do.</p>
 <p>2. When you can see you're signed in, leave this window open, go back to VS Code and press Return there.</p>
