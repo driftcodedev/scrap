@@ -16,7 +16,7 @@
 # for good there's no card is saved too, as the answer for that link. The list is worked from the top down.
 #
 # The sign-in: nobody's password is kept anywhere. You sign in once, by hand, with 27.py on your Mac (a browser window
-# on the account's own address); the signed-in session is kept, locked with SCAN_SCRAMBLE_KEY, in scan-results as
+# on the account's own address); the signed-in session is kept, locked with CL_SESSION_KEY, in scan-results as
 # cl-session/<account>.txt, and the run saves it again as the site renews it. If the site signs the account out, the
 # run stops and waits until you've run 27.py again. With no sign-in saved, nothing is opened at all.
 #
@@ -28,8 +28,9 @@
 # SCAN_SCRAMBLE_KEY), and 26.csv, how many pages each night opened and why it stopped. The logs (and the reports on
 # the "CL opener reports" issue) only show row numbers and counts.
 #
-# Secrets: the same ones as 17.yml, nothing new (CARD_READ_KEY, CARD_INBOX_KEY, SCAN_RESULTS_KEY, DECODO_PASSWORD,
-# SCAN_SCRAMBLE_KEY).
+# Secrets: the same ones as 17.yml (CARD_READ_KEY, CARD_INBOX_KEY, SCAN_RESULTS_KEY, DECODO_PASSWORD,
+# SCAN_SCRAMBLE_KEY) and one more, CL_SESSION_KEY: the key the saved sign-ins are locked with. 27.py makes it on your
+# Mac the first time (it stays there as cl-session-key.txt) and walks you through adding it here.
 
 name: CL opener
 
@@ -135,6 +136,8 @@ jobs:
           LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
           SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }} # (to see whether the account has a sign-in saved)
           SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
+          SESSION_KEY: ${{ secrets.CL_SESSION_KEY }}
+          SESSION_KEY_WHERE: "the CL_SESSION_KEY secret in scrap"
         run: |
           if [ -z "$LINK_KEY" ]; then
             echo "The SCAN_SCRAMBLE_KEY secret isn't set, so progress can't be kept without the links showing. Add it and run again."
@@ -191,6 +194,8 @@ jobs:
           KEY_WHERE: "the CARD_INBOX_KEY secret in scrap"
           SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }}
           SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
+          SESSION_KEY: ${{ secrets.CL_SESSION_KEY }}
+          SESSION_KEY_WHERE: "the CL_SESSION_KEY secret in scrap"
         run: |
           set -o pipefail
           xvfb-run -a -s "-screen 0 1920x1080x24" python code/24.py open 2>&1 | tee "$RUNNER_TEMP/opener.log"

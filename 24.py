@@ -245,7 +245,10 @@ COUNT_FILE = env("COUNT_FILE", "")  # the nights' page counts, kept beside the s
 TRY_PAGES = int(env_num("TRY_PAGES", 0))  # a trial started by hand: this many pages now, whatever the hour (they
 #   count towards the night's number like any others)
 SESSION_FOLDER = env("SESSION_FOLDER", "cl-session")  # in SHARE_REPO: each account's saved sign-in, as <account>.txt,
-#   locked with LINK_KEY - made by signing in by hand once (sign_in, below); nobody's password is kept anywhere
+#   locked with SESSION_KEY - made by signing in by hand once (sign_in, below); nobody's password is kept anywhere
+SESSION_KEY = os.environ.get("SESSION_KEY", "").strip()  # the key the saved sign-ins are locked with: the
+#   CL_SESSION_KEY secret here, the same text as the key file 27.py made on the Mac. Never printed.
+SESSION_KEY_WHERE = env("SESSION_KEY_WHERE", "the CL_SESSION_KEY secret")  # where that key is kept, for messages
 SESSION_SAVE_PAGES = int(env_num("SESSION_SAVE_PAGES", 150))  # the sign-in is saved again this often, and at the end
 SIGNIN_HELPER = env("SIGNIN_HELPER", "27.py")  # (what messages call the way to sign in)
 SIGNIN_REAL_CHROME = env_bool("SIGNIN_REAL_CHROME", False)  # sign in with the Chrome on that computer instead
@@ -381,6 +384,10 @@ def account_gate():
         return f"tonight's run was stopped ({NIGHT['stopped']}) and stays stopped until tomorrow night"
     state, mark_, why = load_session()
     if state is None:
+        if SESSION_KEY_WHERE in why:  # the key, not the sign-in: nothing to sign in again for
+            return (f"account {PART}'s saved sign-in can't be used ({why}). Copy the text of cl-session-key.txt (in "
+                    "the home folder on the Mac) into the CL_SESSION_KEY secret in this repo: Settings > Secrets "
+                    "and variables > Actions. The next run picks it up")
         return (f"account {PART} isn't signed in for this run ({why}). Sign in with {SIGNIN_HELPER} on the Mac; "
                 "the next run picks it up")
     dead = last_signin_stop()
@@ -397,7 +404,7 @@ def account_gate():
 # ---- the account's saved sign-in ----
 def session_keys():
     if not SESSION_KEYS:
-        master = hashlib.pbkdf2_hmac("sha256", LINK_KEY.encode("utf-8"), b"cl-session|v1", 200000, 32)
+        master = hashlib.pbkdf2_hmac("sha256", SESSION_KEY.encode("utf-8"), b"cl-session|v1", 200000, 32)
         SESSION_KEYS.extend((hmac.new(master, b"lock", hashlib.sha256).digest(),
                              hmac.new(master, b"seal", hashlib.sha256).digest()))
     return SESSION_KEYS
@@ -408,7 +415,7 @@ def session_stream(key, nonce, n):
 
 
 def lock_session(state):
-    """The sign-in as text nobody can read or alter without LINK_KEY (scrambled, then sealed)."""
+    """The sign-in as text nobody can read or alter without SESSION_KEY (scrambled, then sealed)."""
     lock, seal_ = session_keys()
     data = zlib.compress(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9)
     data += os.urandom(-len(data) % 1024)  # (zlib ignores what follows its end; this hides the exact size)
@@ -420,12 +427,12 @@ def lock_session(state):
 
 
 def unlock_session(text):
-    """The sign-in lock_session() locked (None if it wasn't locked with this LINK_KEY, or was altered)."""
+    """The sign-in lock_session() locked (None if it wasn't locked with this SESSION_KEY, or was altered)."""
     try:
         raw = base64.b64decode("".join(str(text).split()), validate=True)
         lock, seal_ = session_keys()
         head, nonce, tag, body = raw[:4], raw[4:20], raw[20:52], raw[52:]
-        if not LINK_KEY or head != b"CLS1" or not hmac.compare_digest(
+        if not SESSION_KEY or head != b"CLS1" or not hmac.compare_digest(
                 tag, hmac.new(seal_, head + nonce + body, hashlib.sha256).digest()):
             return None
         data = bytes(a ^ b for a, b in zip(body, session_stream(lock, nonce, len(body))))
@@ -441,8 +448,8 @@ def session_mark(text):
 
 def load_session():
     """(the account's saved sign-in, the mark of its file, "") - or (None, "", why there's none to use)."""
-    if not LINK_KEY:
-        return None, "", "the SCAN_SCRAMBLE_KEY secret isn't set"
+    if not SESSION_KEY:
+        return None, "", f"{SESSION_KEY_WHERE} isn't set"
     if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
         return None, "", f"{SHARE_KEY_WHERE} isn't set"
     name = f"{SESSION_FOLDER}/{PART}.txt"
@@ -470,7 +477,7 @@ def load_session():
         return None, "", "its saved sign-in couldn't be downloaded"
     state = unlock_session(out)
     if state is None:
-        return None, "", "its saved sign-in can't be unlocked with this SCAN_SCRAMBLE_KEY"
+        return None, "", f"{SESSION_KEY_WHERE} isn't the same text as the key it was locked with"
     return state, session_mark(out), ""
 
 
@@ -562,7 +569,7 @@ TRACKERS = {
 # which made every page download the site's code again (2.4 MB a page in the first real run).
 BLOCK_PATTERNS = ([{"resourceType": t, "requestStage": "Request"} for t in ("Image", "Media", "Font")]
                   + [{"urlPattern": p, "requestStage": "Request"} for d in sorted(TRACKERS) for p in (f"*://{d}/*", f"*://*.{d}/*")])
-SECRETS = [s for s in (PASSWORD, KEY, LINK_KEY, SHARE_KEY) if len(s) >= 6]  # (links with a password in them are hidden whole anyway)
+SECRETS = [s for s in (PASSWORD, KEY, LINK_KEY, SHARE_KEY, SESSION_KEY) if len(s) >= 6]  # (links with a password in them are hidden whole anyway)
 URL_RE = re.compile(r"""\b(?:https?|wss?|file)://[^\s"'<>)]+""", re.I)
 HOSTS_RE = None  # the hostnames in the links file, hidden from all output
 # ATTACH: each read's file also gets what the page itself says about the card, as new keys after the extension's own
@@ -2549,45 +2556,31 @@ SIGNIN_PAGE = """<html><head><title>Sign in - account {n}</title></head>
 </body></html>"""
 
 
-def key_matches(sealed):
-    """True or False: LINK_KEY is (isn't) the key a note sealed by the scan run was made with. None if the note
-    can't be used to tell."""
-    try:
-        raw = base64.b64decode("".join(str(sealed).split()), validate=True)
-        if len(raw) < 48 + 512:
-            return None
-        key = hashlib.sha256(b"seal|" + LINK_KEY.encode("utf-8")).digest()
-        return hmac.compare_digest(raw[16:48], hmac.new(key, raw[:16] + raw[48:], hashlib.sha256).digest())
-    except Exception:
-        return None
-
-
 async def sign_in():
     """Run by 27.py on your Mac: opens a browser window on the account's own address for you to sign in by hand.
     When you say so, the signed-in session - that site's cookies and storage, nothing else - is saved, locked with
-    SCAN_SCRAMBLE_KEY, for the cloud run to use. Nothing of it is shown, logged or left on the Mac, and no password
+    its own key (SESSION_KEY), for the cloud run to use. Nothing of it is shown, logged or left on the Mac, and no password
     is ever seen by this program."""
     from scrapling.fetchers import AsyncStealthySession, FetcherSession
 
-    if not LINK_KEY:
-        raise Stop("The scramble key is missing, so the sign-in couldn't be locked. Nothing was opened.")
+    if not SESSION_KEY:
+        raise Stop(f"{SESSION_KEY_WHERE[0].upper() + SESSION_KEY_WHERE[1:]} is missing, so the sign-in couldn't be "
+                   "locked. Nothing was opened.")
     if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
         raise Stop(f"{SHARE_KEY_WHERE[0].upper() + SHARE_KEY_WHERE[1:]} is missing, so there's nowhere to save the "
                    "sign-in. Nothing was opened.")
     if USE_PROXY and not PASSWORD:
         raise Stop("The proxy password is missing. Nothing was opened.")
-    note_file = os.environ.get("KEY_CHECK_FILE", "")
-    if note_file and os.path.isfile(note_file):
-        with open(note_file, encoding="utf-8", errors="replace") as f:
-            if key_matches(f.read()) is False:
-                raise Stop("The scramble key here isn't the same text as the SCAN_SCRAMBLE_KEY secret in scrap, so "
-                           "the cloud run couldn't unlock a sign-in saved with it. Nothing was opened.")
     rc, out = git(["ls-remote", "-q", share_url(), "HEAD"], timeout=60)
     if rc != 0:
         if SHARE_AUTH.search(out):
             raise Stop(f"GitHub turned down {SHARE_KEY_WHERE}: it's wrong, expired, or can't write to {share_name()}. "
                        "Nothing was opened.")
         raise Stop(f"Couldn't reach GitHub ({out.strip()[:120]}). Check the internet connection and try again.")
+    if "isn't the same text" in load_session()[2]:  # (a sign-in saved earlier, by the cloud run or from here)
+        say(f"Note: the sign-in saved for account {PART} before can't be unlocked with {SESSION_KEY_WHERE}, so that "
+            "key and the CL_SESSION_KEY secret on GitHub may not hold the same text. After this, check that the "
+            "secret is a copy of it.")
     port = sorted(Ports(PROXY_PORTS).free)[0] if USE_PROXY else None
     zone = None
     if USE_PROXY:

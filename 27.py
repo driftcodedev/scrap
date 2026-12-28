@@ -12,17 +12,19 @@ What happens when you press Run (the triangle in VS Code):
      code by email - whatever the site asks). Nothing you type is seen or kept by this program.
   3. When you're signed in, come back to VS Code, click in the terminal at the bottom and press Return.
   4. The signed-in session - that one site's cookies and saved storage, nothing of any other site - is locked with
-     your scramble key and saved to scan-results as cl-session/<account>.txt. The window closes and nothing of it is
-     left on this Mac. Without the scramble key the saved file can't be read by anyone.
+     a key of its own and saved to scan-results as cl-session/<account>.txt. The window closes and nothing of it is
+     left on this Mac. Without that key the saved file can't be read by anyone.
 From then on the CL run uses it, and saves it again each night as the site renews it, so normally this is done once
 per account. If the site ever signs the account out, the CL run stops for the night, says so, and waits until you
 run this again.
 
-Three files in your home folder are used, all of which you already have (from 19.py):
-  - decodo-isp-password.txt   the ISP plan's proxy password
-  - scan-scramble-key.txt     the exact text you saved as the SCAN_SCRAMBLE_KEY secret in scrap
-  - scan-results-key.txt      the key you saved as the SCAN_RESULTS_KEY secret
-No new secrets are needed on GitHub.
+Files in your home folder that it uses:
+  - decodo-isp-password.txt   the ISP plan's proxy password (you have it already)
+  - scan-results-key.txt      the key you saved as the SCAN_RESULTS_KEY secret (the one that can write to scan-results)
+  - cl-session-key.txt        the key the sign-in is locked with. You don't make this one: the first time, 27.py makes
+                              it, saves it here, and walks you through adding the same text to GitHub as one new
+                              secret, CL_SESSION_KEY (it's put on your clipboard for that, never shown). Keep the file:
+                              it's the only copy you can read, since GitHub doesn't show a secret again.
 
 While the CL run has an account, don't use that account in another browser (and stop the laptop's nightly run for
 it): one account in two places at once is what sites notice. Don't sign out in the window either - just let it close.
@@ -40,7 +42,9 @@ PROXY_HOST = "isp.decodo.com"
 PROXY_USER = "spdtx2m9da"
 SHARE_REPO = "driftcodedev/scan-results"  # the saved sign-in goes here, locked, as cl-session/<account>.txt
 SHARE_KEY_FILE = "~/scan-results-key.txt"  # a GitHub key that can write to scan-results
-SCRAMBLE_FILE = "~/scan-scramble-key.txt"  # the same text as the SCAN_SCRAMBLE_KEY secret in scrap
+SESSION_KEY_FILE = "~/cl-session-key.txt"  # the key the sign-in is locked with (made here the first time); the
+#                                            CL_SESSION_KEY secret in scrap holds the same text
+SECRET_PAGE = "https://github.com/driftcodedev/scrap/settings/secrets/actions/new"  # where that secret is added
 CODE_REPO = "driftcodedev/scrap"  # where the latest 24.py comes from
 FOLDER = "~/scrap-private"  # this Mac's working folder
 # -------------------------------------------
@@ -49,6 +53,7 @@ import asyncio
 import importlib.metadata
 import importlib.util
 import os
+import secrets as token_maker
 import shutil
 import subprocess
 import sys
@@ -170,15 +175,61 @@ def load_opener(path):
     return mod
 
 
+def clipboard(text):
+    """Puts text on the clipboard (or clears it). False if this computer has no way to."""
+    if not shutil.which("pbcopy"):
+        return False
+    try:
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=20, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def session_key():
+    """The key the sign-in is locked with. The first time, it's made here and you add the same text to GitHub as the
+    CL_SESSION_KEY secret: it goes onto your clipboard for that and is never shown."""
+    path, added = os.path.expanduser(SESSION_KEY_FILE), os.path.join(WORK, "key-added")
+    key = read_file(SESSION_KEY_FILE)
+    if key and os.path.isfile(added):
+        return key
+    if not key:
+        key = token_maker.token_urlsafe(48)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # (only you can read the file)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(key + "\n")
+        note(f"First time: a key to lock the sign-in with was made and saved in {SESSION_KEY_FILE}. Keep that file.")
+    secrets.append(key)
+    copied = clipboard(key)
+    opened = False
+    if not os.environ.get("TEST_NO_PAGE") and shutil.which("open"):
+        opened = subprocess.run(["open", SECRET_PAGE], capture_output=True).returncode == 0
+    note("One thing to do on GitHub, once: the CL run needs the same key, as a secret in scrap.")
+    print("    1. " + ("GitHub's 'New secret' page for scrap is opening in your browser."
+                       if opened else f"In your browser, open  {SECRET_PAGE}")
+          + " (Or: scrap > Settings > Secrets and variables > Actions > New repository secret.)", flush=True)
+    print("    2. In 'Name' type:  CL_SESSION_KEY", flush=True)
+    print("    3. Click in 'Secret' and " + ("press Cmd+V (the key is on your clipboard)."
+                                             if copied else f"paste the text of {SESSION_KEY_FILE} (open it in "
+                                             "TextEdit, Cmd+A, Cmd+C).") + " Then click 'Add secret'.", flush=True)
+    try:
+        answer = input("\nWhen the secret is added, press Return here (or type q and Return to stop): ")
+    except EOFError:
+        raise Problem("This needs a terminal to wait for you in. In VS Code, run it with the triangle (Run Python File).")
+    finally:
+        if copied:
+            clipboard("")  # (the key doesn't stay on the clipboard)
+    if answer.strip().lower() in ("q", "quit", "cancel"):
+        raise Problem("Stopped before the sign-in. Press Run again when you're ready; it picks up at this step.")
+    with open(added, "w", encoding="utf-8") as f:
+        f.write("the CL_SESSION_KEY secret was added\n")
+    return key
+
+
 def set_up():
     """Hands 24.py what it needs from the files on this Mac."""
     if ACCOUNT not in ACCOUNT_PORTS:
         raise Problem(f"ACCOUNT at the top of 27.py is {ACCOUNT}; it has to be one of {sorted(ACCOUNT_PORTS)}.")
-    scramble = read_file(SCRAMBLE_FILE)
-    if not scramble:
-        raise Problem(f"There's no {SCRAMBLE_FILE} yet. It must hold the exact text you saved as the SCAN_SCRAMBLE_KEY "
-                      "secret in scrap: the sign-in is locked with it, and the CL run unlocks it with the secret. "
-                      + HOW_TO_SAVE.format(what="just that text", name=os.path.basename(SCRAMBLE_FILE)))
     share_key = read_file(SHARE_KEY_FILE)
     if not share_key and not os.environ.get("SHARE_URL"):
         raise Problem(f"There's no {SHARE_KEY_FILE} yet. It must hold the key you saved as the SCAN_RESULTS_KEY secret "
@@ -190,16 +241,18 @@ def set_up():
     if not password:
         raise Problem(f"There's no proxy password in {PASSWORD_FILE} yet. "
                       + HOW_TO_SAVE.format(what="just the password", name=os.path.basename(PASSWORD_FILE)))
-    secrets.extend(s for s in (scramble, share_key, password) if s)
+    secrets.extend(s for s in (share_key, password) if s)
+    key = session_key()
     run_dir = os.path.join(WORK, "run")
     os.makedirs(run_dir, exist_ok=True)
     os.environ.update({
-        "LINK_KEY": scramble, "SHARE_REPO": SHARE_REPO, "SHARE_KEY_WHERE": f"the key in {SHARE_KEY_FILE}",
+        "SESSION_KEY": key, "SESSION_KEY_WHERE": f"the key in {SESSION_KEY_FILE}",
+        "SHARE_REPO": SHARE_REPO, "SHARE_KEY_WHERE": f"the key in {SHARE_KEY_FILE}",
         "DECODO_PASSWORD": password, "PROXY_HOST": PROXY_HOST, "PROXY_USER": PROXY_USER, "USE_PROXY": "true",
         "PROXY_PORTS": os.environ.get("TEST_PROXY_PORTS") or ACCOUNT_PORTS[ACCOUNT],
         "PART": str(ACCOUNT), "PARTS": str(max(ACCOUNT_PORTS)), "ACCOUNT_MODE": "true", "MATCH_TIMEZONE": "true",
         "HEADLESS": "false", "SIGNIN_HELPER": "27.py", "WORK_DIR": WORK, "REPO_DIR": run_dir,
-        "STATUS_FILE": os.path.join(run_dir, "progress.csv"), "KEY_CHECK_FILE": os.path.join(CODE_COPY, "21.txt"),
+        "STATUS_FILE": os.path.join(run_dir, "progress.csv"),
         "SIGNIN_REAL_CHROME": "true" if USE_YOUR_CHROME or os.environ.get("TEST_REAL_CHROME") else "false",
     })
     if share_key:
@@ -223,9 +276,8 @@ def main():
         try:
             done = asyncio.run(opener.sign_in())
         except opener.Stop as e:
-            text = str(e).replace("The scramble key here", f"The text in {SCRAMBLE_FILE}")
-            raise Problem(text.replace("the DECODO_PASSWORD secret and PROXY_USER in 23.yml",
-                                       f"{PASSWORD_FILE} and PROXY_USER at the top of 27.py"))
+            raise Problem(str(e).replace("the DECODO_PASSWORD secret and PROXY_USER in 23.yml",
+                                         f"{PASSWORD_FILE} and PROXY_USER at the top of 27.py"))
         if done:
             note(f"Done. Account {ACCOUNT} is signed in for the CL run. If this is its first time, tell Claude, so the "
                  "run can be switched on with a short trial first.")
