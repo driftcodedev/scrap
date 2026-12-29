@@ -226,6 +226,8 @@ BLOCK_NAMES = {"challenge", "firewall", "fingerprint", "ip ban", "rate limit"}  
 # time, never faster than PAGE_EVERY_SECONDS, only in the night hours, a set number of pages a night, and a full stop
 # at the first sign the site minds. Nothing is tried twice in a night and no other address is ever used.
 ACCOUNT_MODE = env_bool("ACCOUNT_MODE", False)
+INBOX_SAVE = env_bool("INBOX_SAVE", True)  # False = no copy in INBOX_REPO: each read is saved straight to SHARE_REPO,
+#   the only place it is kept (and it counts as saved once it's there)
 NIGHT_ZONE = env("NIGHT_ZONE", "America/New_York")
 
 
@@ -1358,7 +1360,7 @@ class Share:
     def start(self):
         if SHARE_REPO and not self.on:
             say(f"{SHARE_KEY_WHERE[0].upper() + SHARE_KEY_WHERE[1:]} isn't set yet, so reads only go to the inbox repo.")
-        if self.on:
+        if self.on and INBOX_SAVE:  # (with no inbox copy there's nothing to catch up from)
             self.task = asyncio.ensure_future(self.run(sync=True))
 
     def add(self, files):
@@ -1427,17 +1429,26 @@ class Saver:
             ms = int(time.time() * 1000)
             files = [f for i, (key, rec) in enumerate(batch.items())
                      if (f := file_for(rec, ms + i, EXTRAS.get(key), key))]
+            where = "the inbox repo" if INBOX_SAVE else share_name()
             try:
-                n = await asyncio.to_thread(push_reads_fast, files) if FAST_SAVE and files else None
-                if n is None:
-                    n = await asyncio.to_thread(push_reads, files)
+                if not INBOX_SAVE:  # straight to SHARE_REPO, the only place these reads are kept
+                    if files:
+                        await asyncio.to_thread(share_save, files)
+                    n = len(files)
+                else:
+                    n = await asyncio.to_thread(push_reads_fast, files) if FAST_SAVE and files else None
+                    if n is None:
+                        n = await asyncio.to_thread(push_reads, files)
             except Stop:
                 raise
+            except ShareRefused:
+                raise Stop(f"GitHub turned down {SHARE_KEY_WHERE}: it's wrong, expired, or can't write to "
+                           f"{share_name()}, so reads can't be saved.")
             except Exception as e:
-                say(f"Saving to the inbox repo failed ({short(e)}).")
+                say(f"Saving to {where} failed ({short(e)}).")
                 n = 0
             if not n:
-                say(f"Couldn't save {len(batch)} reads to the inbox repo; trying again with the next batch.")
+                say(f"Couldn't save {len(batch)} reads to {where}; trying again with the next batch.")
                 return
             for key in batch:
                 if self.pending.get(key) is batch[key]:
@@ -1449,9 +1460,12 @@ class Saver:
                     self.links.pop(key, None)
             self.saved += n
             self.saves += 1
-            self.share.add(files)
+            if INBOX_SAVE:
+                self.share.add(files)
+            else:
+                self.share.copied += n
             save_status(self.status)
-            say(f"Saved {n} read{'s' if n != 1 else ''} to the inbox repo ({self.saved} this run).")
+            say(f"Saved {n} read{'s' if n != 1 else ''} to {where} ({self.saved} this run).")
 
     def soon(self, job):
         """FAST_SAVE: starts a save in the background if one isn't going already. Reads that come in during a save go
@@ -2456,6 +2470,20 @@ async def check_proxy(job):
     raise Stop(f"Couldn't reach the Decodo proxy ({problem}). No links were tried; the next run tries again.")
 
 
+def check_share_key():
+    """INBOX_SAVE off: the reads' only home is SHARE_REPO, so its key is checked before anything is opened."""
+    if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
+        raise Stop(f"{SHARE_KEY_WHERE[0].upper() + SHARE_KEY_WHERE[1:]} isn't set, and these reads are saved to "
+                   f"{share_name()} only. No links were tried.")
+    rc, out = git(["ls-remote", "-q", share_url(), "HEAD"], timeout=60)
+    if rc != 0:
+        if SHARE_AUTH.search(out):
+            raise Stop(f"GitHub turned down {SHARE_KEY_WHERE}: it's wrong, expired, or can't write to "
+                       f"{share_name()}. No links were tried.")
+        raise Stop(f"Couldn't reach {share_name()} ({out.strip()[:120]}). No links were tried; the next run tries again.")
+    say(f"The key for {share_name()} was accepted.")
+
+
 def check_key():
     rc, out = git(["ls-remote", "-q", inbox_url(), "HEAD"], timeout=60)
     if rc != 0:
@@ -2581,7 +2609,10 @@ async def open_links():
         loop.add_signal_handler(signal.SIGINT, ask_stop)
     except (NotImplementedError, RuntimeError, ValueError):
         pass
-    check_key()
+    if INBOX_SAVE:
+        check_key()
+    else:
+        check_share_key()
     job.saver.share.start()  # (catches up on earlier reads in the background while the browsers start)
     if USE_PROXY:
         await check_proxy(job)

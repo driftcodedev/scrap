@@ -15,9 +15,10 @@
 #   - it stops for the night - and the run shows as failed, so you get GitHub's email - the moment a read says the
 #     daily limit was reached, the site shows its sign-in page or a warning, the address is turned away, or two pages
 #     in a row give nothing.
-# The pages are read by the cl-reader extension (from results-links); each read is saved to cl/ in your inbox repo as
-# <name>_<number>.json and copied to cl/ in scan-results (history kept at one entry, no message). A page that says
-# for good there's no card is saved too, as the answer for that link.
+# The pages are read by the cl-reader extension (from results-links); each read is saved to cl/ in scan-results as
+# <name>_<number>.json (history kept at one entry, no message), within about a minute of being read. That's the only
+# place these reads go: no copy is kept in card-inbox (they're large, and that repo keeps everything for good).
+# A page that says for good there's no card is saved too, as the answer for that link.
 #
 # The sign-in: nobody's password is kept anywhere. You sign in once, by hand, with 27.py on your Mac (a browser window
 # on the account's own address); the signed-in session is kept, locked with CL_SESSION_KEY, in scan-results as
@@ -32,8 +33,8 @@
 # turned back into the link without SCAN_SCRAMBLE_KEY), and 26.csv, how many pages each night opened and why it stopped. The logs (and the reports on
 # the "CL opener reports" issue) only show row numbers and counts.
 #
-# Secrets: the same ones as 17.yml (CARD_READ_KEY, CARD_INBOX_KEY, SCAN_RESULTS_KEY, DECODO_PASSWORD,
-# SCAN_SCRAMBLE_KEY) and one more, CL_SESSION_KEY: the key the saved sign-ins are locked with. 27.py makes it on your
+# Secrets: CARD_READ_KEY, SCAN_RESULTS_KEY, DECODO_PASSWORD, SCAN_SCRAMBLE_KEY (as for 17.yml; CARD_INBOX_KEY isn't
+# used here) and one more, CL_SESSION_KEY: the key the saved sign-ins are locked with. 27.py makes it on your
 # Mac the first time (it stays there as cl-session-key.txt) and walks you through adding it here.
 
 name: CL opener
@@ -97,9 +98,8 @@ env:
   SCANS_FILE: "data/cl/cl.csv" # the only file taken from card-data
   EXTENSION_REPO: "driftcodedev/results-links"
   EXTENSION_FOLDER: "cl-reader" # the only folder taken from results-links
-  INBOX_REPO: "driftcodedev/card-inbox"
-  INBOX_FOLDER: "cl" # these reads go here
-  SHARE_REPO: "driftcodedev/scan-results" # and a copy of each one here, history kept at one entry
+  INBOX_SAVE: "false" # no copy of these reads in card-inbox
+  SHARE_REPO: "driftcodedev/scan-results" # each read is saved here, history kept at one entry
   SHARE_FOLDER: "cl"
   NAME_KEY: "name" # a read's file is named after this key of the read: <name>_<number>.json
   LINKS_FILE: "list.csv"
@@ -205,8 +205,6 @@ jobs:
         env:
           LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
           DECODO_PASSWORD: ${{ secrets.DECODO_PASSWORD }}
-          CARD_INBOX_KEY: ${{ secrets.CARD_INBOX_KEY }}
-          KEY_WHERE: "the CARD_INBOX_KEY secret in scrap"
           SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }}
           SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
           SESSION_KEY: ${{ secrets.CL_SESSION_KEY }}
