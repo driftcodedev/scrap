@@ -254,6 +254,7 @@ BAD_IN_A_ROW = int(env_num("BAD_IN_A_ROW", 2))  # this many pages in a row with 
 ALERT_STOPS = ("limit", "sign-in", "warning", "turned away", "nothing read")  # these end the run as failed, so that
 #   it gets noticed
 COUNT_FILE = env("COUNT_FILE", "")  # the nights' page counts, kept beside the shared progress (numbers only)
+ONLY_ACCOUNT = int(env_num("ONLY_ACCOUNT", 0))  # a run started by hand for one account: the others sit it out
 TRY_PAGES = int(env_num("TRY_PAGES", 0))  # a trial started by hand: this many pages now, whatever the hour (they
 #   count towards the night's number like any others)
 SESSION_FOLDER = env("SESSION_FOLDER", "cl-session")  # in SHARE_REPO: each account's saved sign-in, as <account>.txt,
@@ -463,6 +464,8 @@ def last_signin_stop():
 def account_gate():
     """ACCOUNT_MODE: "" if pages may be opened now, else why not. Leaves the account's saved sign-in in SESSION."""
     inside = load_night()
+    if ONLY_ACCOUNT and ONLY_ACCOUNT != PART:
+        return f"this run was started for account {ONLY_ACCOUNT} only"
     if not inside and not TRY_PAGES:
         return (f"it's outside the hours a run may start in ({clock_text(NIGHT_HOURS[0])} to "
                 f"{clock_text(NIGHT_HOURS[1])}, {NIGHT_ZONE})")

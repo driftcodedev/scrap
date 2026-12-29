@@ -44,6 +44,9 @@ on:
       try:
         description: "A test: open this many pages now, whatever the hour (0 = an ordinary run)"
         default: "0"
+      account:
+        description: "Only this account (1 or 2); leave empty for all of them"
+        default: ""
   schedule:
     - cron: "11,41 6-15 * * *" # every half hour from about 2 AM to 11 AM Eastern (UTC here); the hours are checked by the run
 
@@ -72,6 +75,7 @@ env:
   STOP_FOLDER: "cl-stops" # ...saves those pages' links, and what each one said, as one file in this folder of scan-results...
   STOP_REST_DAYS: "3" # ...and lets them rest this long, so the next night doesn't stop at the same place
   TRY_PAGES: ${{ github.event.inputs.try || '0' }}
+  ONLY_ACCOUNT: ${{ github.event.inputs.account || '0' }}
   SESSION_FOLDER: "cl-session" # in scan-results: each account's saved sign-in, locked
   BROWSERS: "1"
   LIMIT: "0"
