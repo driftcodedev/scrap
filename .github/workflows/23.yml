@@ -108,7 +108,7 @@ env:
   STATUS_FILE: ${{ github.workspace }}/progress.csv # this machine's progress
   SHARED_STATUS: ${{ github.workspace }}/code/25.csv # the progress kept in this repo
   COUNT_FILE: ${{ github.workspace }}/code/26.csv # each night's page count
-  PARTS: "1" # how many accounts (each one gets its own share of the list)
+  PARTS: "2" # how many accounts (each one gets its own share of the list: half of the links each, read from the top)
 
 jobs:
   open:
@@ -122,6 +122,8 @@ jobs:
           # always goes out on the same address, and no two accounts share one)
           - part: 1
             ports: "10050"
+          - part: 2
+            ports: "10049"
     env:
       PART: ${{ matrix.part }}
       PROXY_PORTS: ${{ matrix.ports }}
