@@ -226,6 +226,10 @@ BLOCK_NAMES = {"challenge", "firewall", "fingerprint", "ip ban", "rate limit"}  
 # time, never faster than PAGE_EVERY_SECONDS, only in the night hours, a set number of pages a night, and a full stop
 # at the first sign the site minds. Nothing is tried twice in a night and no other address is ever used.
 ACCOUNT_MODE = env_bool("ACCOUNT_MODE", False)
+SHARE_KEEP_DAYS = env_num("SHARE_KEEP_DAYS", 0.0)  # the "clean" step takes reads older than this out of SHARE_FOLDER
+#   (going by the time at the end of each file's own name); 0 = everything is kept
+SHARE_KEEP_PAUSE_NIGHTS = int(env_num("SHARE_KEEP_PAUSE_NIGHTS", 3))  # ...but nothing is taken out while the list has
+#   been exactly the same this many nights running: then the reads may not have been filed yet
 INBOX_SAVE = env_bool("INBOX_SAVE", True)  # False = no copy in INBOX_REPO: each read is saved straight to SHARE_REPO,
 #   the only place it is kept (and it counts as saved once it's there)
 NIGHT_ZONE = env("NIGHT_ZONE", "America/New_York")
@@ -1320,6 +1324,74 @@ def share_save(files, folder=None):
                 share_git(["update-ref", "-d", SHARE_TIP])  # emptied: start it again
             time.sleep(random.uniform(0.5, 2) + attempt / 2)
         raise RuntimeError(out.strip()[:150] or "the save didn't go through")
+
+
+OLD_READ = re.compile(r"^[A-Za-z0-9._ -]+_(\d{13})\.json$")  # <name>_<when it was saved, in ms>.json
+
+
+def share_clean(days, now=None):
+    """Takes the reads older than `days` out of SHARE_FOLDER in SHARE_REPO, going by the time at the end of each
+    file's own name. Like a save: one new entry in place of the old one. Nothing else in the repo is touched, and
+    no file is opened. Returns (how many were taken out, how many newer ones stay, how many files there have names
+    it doesn't recognise and so leaves alone)."""
+    cutoff = ((now if now is not None else time.time()) - days * 86400) * 1000
+    with SHARE_LOCK:
+        share_open()
+        out = ""
+        for attempt in range(8):
+            rc, out = share_git(["fetch", "-q", "--depth", "1", "origin", f"+{SHARE_REF}:{SHARE_TIP}"])
+            if rc != 0:
+                if "couldn't find remote ref" in out.lower():
+                    return 0, 0, 0  # (nothing there at all)
+                time.sleep(2 + attempt)
+                continue
+            base = share_open()
+            rc, out = share_git(["ls-tree", "--name-only", base, f"{SHARE_FOLDER}/"])
+            if rc != 0:
+                raise RuntimeError(out.strip()[:150] or "couldn't list the reads")
+            old, newer, odd = [], 0, 0
+            for path in out.splitlines():
+                found = OLD_READ.match(path.rsplit("/", 1)[-1]) if path.startswith(SHARE_FOLDER + "/") else None
+                if not found or int(found.group(1)) <= 1.7e12:  # (not a time this reader could have written)
+                    odd += 1
+                elif int(found.group(1)) < cutoff:
+                    old.append(path)
+                else:
+                    newer += 1
+            if not old:
+                return 0, newer, odd
+            new = share_entry(base, "".join(f"0 {'0' * 40}\t{p}\n" for p in old))
+            if new is None:
+                return 0, newer, odd
+            rc, out = share_git(["push", "-q", f"--force-with-lease={SHARE_REF}:{base}", "origin", f"{new}:{SHARE_REF}"])
+            if rc == 0:
+                share_git(["update-ref", SHARE_TIP, new])
+                return len(old), newer, odd
+            time.sleep(random.uniform(0.5, 2) + attempt / 2)  # it changed on GitHub meanwhile: look again
+        raise RuntimeError(out.strip()[:150] or "the clean-up didn't go through")
+
+
+def clean_old_reads():
+    """The "clean" step, once a night: SHARE_KEEP_DAYS, unless the list has stayed the same too long."""
+    if SHARE_KEEP_DAYS <= 0:
+        say("Old reads: all kept (SHARE_KEEP_DAYS isn't set).")
+        return
+    if not (SHARE_REPO and (SHARE_KEY or SHARE_URL)):
+        say(f"Old reads: {SHARE_KEY_WHERE} isn't set, so nothing was cleared out.")
+        return
+    recall_night()
+    marks = [v[3] for (_, part), v in sorted(known_nights().items()) if part == PART and v[3]]
+    last = marks[-SHARE_KEEP_PAUSE_NIGHTS:] if SHARE_KEEP_PAUSE_NIGHTS > 0 else []
+    if last and len(last) == SHARE_KEEP_PAUSE_NIGHTS and len(set(last)) == 1:
+        say(f"Old reads: nothing was cleared out. The list has been exactly the same for {SHARE_KEEP_PAUSE_NIGHTS} "
+            "nights, so the reads may not have been filed yet; they're kept until the list changes again.")
+        return
+    n, newer, odd = share_clean(SHARE_KEEP_DAYS)
+    say((f"Old reads: cleared out {n:,} older than {SHARE_KEEP_DAYS:g} days from {SHARE_FOLDER}/ in {share_name()}; "
+         f"{newer:,} newer ones stay." if n else
+         f"Old reads: none older than {SHARE_KEEP_DAYS:g} days in {SHARE_FOLDER}/ in {share_name()} yet "
+         f"({newer:,} reads there).")
+        + (f" {odd:,} file(s) there have names the clean-up doesn't recognise; those are left alone." if odd else ""))
 
 
 def share_sync():
@@ -2878,8 +2950,8 @@ def refresh_progress():
 
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else ""
-    if what not in ("plan", "open", "save", "signin"):
-        sys.exit("Use: python 24.py plan | open | save | signin")
+    if what not in ("plan", "open", "save", "signin", "clean"):
+        sys.exit("Use: python 24.py plan | open | save | signin | clean")
     if what == "signin":
         try:
             setup_logging()
@@ -2901,6 +2973,8 @@ def main():
         elif what == "plan":
             todo, _, _ = plan()
             output(work=str(bool(todo)).lower())
+        elif what == "clean":
+            clean_old_reads()
         else:
             setup_logging()
             asyncio.run(open_links())

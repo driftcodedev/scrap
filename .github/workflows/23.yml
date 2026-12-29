@@ -19,6 +19,8 @@
 # The pages are read by the cl-reader extension (from results-links); each read is saved to cl/ in scan-results as
 # <name>_<number>.json (history kept at one entry, no message), within about a minute of being read. That's the only
 # place these reads go: no copy is kept in card-inbox (they're large, and that repo keeps everything for good).
+# A read stays there 7 days (going by the time in its own file name), then account 1's run clears it out - unless the
+# list has been exactly the same for 3 nights, which means the reads aren't being filed: then nothing is cleared out.
 # A page that says for good there's no card is saved too, as the answer for that link.
 #
 # The sign-in: nobody's password is kept anywhere. You sign in once, by hand, with 27.py on your Mac (a browser window
@@ -106,6 +108,8 @@ env:
   INBOX_SAVE: "false" # no copy of these reads in card-inbox
   SHARE_REPO: "driftcodedev/scan-results" # each read is saved here, history kept at one entry
   SHARE_FOLDER: "cl"
+  SHARE_KEEP_DAYS: "7" # reads older than this are cleared out of that folder (by the time in their file names)...
+  SHARE_KEEP_PAUSE_NIGHTS: "3" # ...but not while the list has been exactly the same this many nights
   NAME_KEY: "name" # a read's file is named after this key of the read: <name>_<number>.json
   LINKS_FILE: "list.csv"
   LINK_COLUMN: "0"
@@ -223,6 +227,16 @@ jobs:
         env:
           LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
         run: python code/24.py save # the progress into 25.csv and the night's count into 26.csv (it saves as it goes, too)
+      - name: Clear out old reads
+        if: always() && matrix.part == 1 && steps.ext.outputs.ready == 'true' && steps.open.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          LINK_KEY: ${{ secrets.SCAN_SCRAMBLE_KEY }}
+          SHARE_KEY: ${{ secrets.SCAN_RESULTS_KEY }}
+          SHARE_KEY_WHERE: "the SCAN_RESULTS_KEY secret in scrap"
+        run: |
+          set -o pipefail
+          python code/24.py clean 2>&1 | tee -a "$RUNNER_TEMP/opener.log"
       - name: Report
         if: always() && (steps.ext.outputs.ready == 'true' || failure())
         continue-on-error: true
