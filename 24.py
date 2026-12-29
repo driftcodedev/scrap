@@ -2581,7 +2581,7 @@ async def open_links():
     if USE_PROXY and not PASSWORD:
         raise Stop("The DECODO_PASSWORD secret isn't set. In this repo: Settings > Secrets and variables > Actions > "
                    "New repository secret. No links were tried.")
-    if not KEY and not INBOX_URL:
+    if INBOX_SAVE and not KEY and not INBOX_URL:
         raise Stop("The CARD_INBOX_KEY secret isn't set: the GitHub key that can write to the inbox repo. In this repo: "
                    "Settings > Secrets and variables > Actions > New repository secret. No links were tried.")
     folder, page = find_extension()
