@@ -4,7 +4,8 @@
 #
 # What it does each night, for the account:
 #   - one browser, on the account's own Decodo address (always the same one), one page at a time;
-#   - it starts between 2:00 and 2:40 AM Eastern (another minute each night) and is normally done by about 7:30 AM;
+#   - it starts between 2:00 and 2:30 AM Eastern (another minute each night, each account its own) and is normally
+#     done by about 7:30 AM;
 #     no run starts after 10:30 AM, and one that's still going may carry on until noon to finish the night's pages;
 #   - the list (cl.csv) is loaded fresh when it starts, and it works from the top down: whatever is on the list that
 #     night is opened, also a link it read on an earlier night. (Only if the list is exactly the same as the night
@@ -25,8 +26,10 @@
 # cl-session/<account>.txt, and the run saves it again as the site renews it. If the site signs the account out, the
 # run stops and waits until you've run 27.py again. With no sign-in saved, nothing is opened at all.
 #
-# GitHub starts scheduled runs late, or skips some, so a run is started every half hour through those hours: each
-# one carries on from where the night stands and ends at once if there's nothing to do (so most take 20 seconds).
+# What starts it: a run is started ("Run workflow", with nothing filled in) at 2:00 AM Eastern, and waits for each
+# account's start time. A run started later in those hours carries on from where the night stands, and ends at once
+# if there's nothing to do. GitHub's own timer below is only a backup: in this repo it has been running hours late
+# and skipping most of its times.
 # "Run workflow" with a number under "try" opens that many pages straight away, whatever the hour - for a first test.
 #
 # Kept in this repo: 25.csv, when each link was last opened and how that went (each link as a code that can't be
@@ -49,7 +52,7 @@ on:
         description: "Only this account (1 or 2); leave empty for all of them"
         default: ""
   schedule:
-    - cron: "11,41 6-15 * * *" # every half hour from about 2 AM to 11 AM Eastern (UTC here); the hours are checked by the run
+    - cron: "11,41 6-15 * * *" # a backup only (see above): every half hour from about 2 AM to 11 AM Eastern (UTC here)
 
 concurrency:
   group: cl-opener
@@ -64,7 +67,8 @@ env:
   NIGHT_ZONE: "America/New_York"
   NIGHT_HOURS: "2:00-10:30" # a run may start between these times (Eastern)...
   NIGHT_LATEST: "12:00" # ...and one that's going may carry on until this time to finish the night's pages
-  NIGHT_START_SPREAD_MINUTES: "40" # a night starts up to this long after 2:00, at another minute each night
+  NIGHT_START_SPREAD_MINUTES: "30" # a night starts up to this long after 2:00, at another minute each night; a run
+  #   that begins before that minute waits for it
   REREAD_AFTER_HOURS: "12" # each night starts at the top of the list as it is then; a link is passed over only if
   #                          it was opened less than this long ago (that is: already tonight)
   NIGHT_PAGES: "925-950" # a night's pages: a number in this range, another one each night (the site's limit: about 1,000)
@@ -80,7 +84,8 @@ env:
   SESSION_FOLDER: "cl-session" # in scan-results: each account's saved sign-in, locked
   BROWSERS: "1"
   LIMIT: "0"
-  RUN_MINUTES: "320" # a run stops after this long (GitHub's limit is 6 hours); a later one carries on the same night
+  RUN_MINUTES: "315" # a run stops after this long, counted from its first page (GitHub's limit for a job is 6 hours,
+  #   and the wait for the start time comes out of those); a later run carries on the same night
   WATCH_MINUTES: "0"
   RESTART_ON_CLEAR: "false"
   NEWEST_FIRST: "false" # from the top of the list down
@@ -114,7 +119,7 @@ jobs:
   open:
     name: "CL pages (account ${{ matrix.part }})"
     runs-on: ubuntu-24.04
-    timeout-minutes: 345
+    timeout-minutes: 358
     strategy:
       fail-fast: false
       matrix:

@@ -281,6 +281,7 @@ NIGHTS = {}  # (night, account) -> [pages, why it stopped, the sign-in's mark, t
 #   for COUNT_FILE
 SESSION = {"state": None, "mark": ""}  # the account's sign-in in use, and the mark of its saved file
 LIST_NOW = {"mark": ""}  # the mark of the list as this run found it
+EARLY = {"seconds": 0.0}  # how long until this account's start time tonight, when a run begins a little before it
 SESSION_KEYS = []
 
 
@@ -314,9 +315,12 @@ def night_now(now=None):
     else:
         day, start, go_on = t.date(), a <= at < b, a <= at < last
     night = day.isoformat()
+    EARLY["seconds"] = 0.0
     if NIGHT_START_SPREAD_MINUTES > 0 and (start or go_on):
         first = datetime(day.year, day.month, day.day, a // 60, a % 60, tzinfo=zone) + timedelta(
             minutes=night_number(night, "start", 0, int(NIGHT_START_SPREAD_MINUTES)))
+        if start and t < first:  # the hours have begun, this account's own start time hasn't: a run waits for it
+            EARLY["seconds"] = (first - t).total_seconds()
         start, go_on = start and t >= first, go_on and t >= first
     return night, start, go_on
 
@@ -468,7 +472,7 @@ def account_gate():
     inside = load_night()
     if ONLY_ACCOUNT and ONLY_ACCOUNT != PART:
         return f"this run was started for account {ONLY_ACCOUNT} only"
-    if not inside and not TRY_PAGES:
+    if not inside and not TRY_PAGES and EARLY["seconds"] <= 0:
         return (f"it's outside the hours a run may start in ({clock_text(NIGHT_HOURS[0])} to "
                 f"{clock_text(NIGHT_HOURS[1])}, {NIGHT_ZONE})")
     if NIGHT["pages"] >= NIGHT["quota"]:
@@ -1039,7 +1043,9 @@ def plan(quiet=False):
         why = account_gate() if todo else ""
         if not quiet:
             say(f"{len(mine):,} links on the list" + (f" ({words})" if words else "") + f": {len(todo):,} to open, "
-                "from the top" + (f" - but nothing is opened now: {why}." if why else "."))
+                "from the top" + (f" - but nothing is opened now: {why}." if why else
+                                  ", once this account's start time tonight has come." if EARLY["seconds"] > 0
+                                  and not TRY_PAGES else "."))
         return ([] if why else todo), links, status
     if not quiet:
         share = f" (this machine's share: part {PART} of {PARTS}, {len(mine):,} links)" if PARTS > 1 else ""
@@ -2585,6 +2591,16 @@ async def open_links():
         raise Stop("The CARD_INBOX_KEY secret isn't set: the GitHub key that can write to the inbox repo. In this repo: "
                    "Settings > Secrets and variables > Actions > New repository secret. No links were tried.")
     folder, page = find_extension()
+    if ACCOUNT_MODE and not TRY_PAGES and EARLY["seconds"] > 0:
+        mins = max(1, round(EARLY["seconds"] / 60))
+        say(f"Account {PART} starts in about {mins} minute{'s' if mins != 1 else ''} tonight; waiting until then.")
+        while EARLY["seconds"] > 0:
+            await asyncio.sleep(min(60, EARLY["seconds"] + 1))
+            night_now()
+        if not load_night():
+            say("The hours a run may start in are over; nothing is opened.")
+            output(more="false")
+            return None
     job = Job(status, folder, page)
     loop = asyncio.get_running_loop()
     presses = []
