@@ -227,7 +227,19 @@ BLOCK_NAMES = {"challenge", "firewall", "fingerprint", "ip ban", "rate limit"}  
 # at the first sign the site minds. Nothing is tried twice in a night and no other address is ever used.
 ACCOUNT_MODE = env_bool("ACCOUNT_MODE", False)
 NIGHT_ZONE = env("NIGHT_ZONE", "America/New_York")
-NIGHT_HOURS = tuple(int(x) for x in re.findall(r"[0-9]+", env("NIGHT_HOURS", "20-7"))[:2])  # from 20:00 to 07:00
+
+
+
+def clock(text):
+    """"10:30" or "10" -> minutes after midnight."""
+    h, _, m = str(text).strip().partition(":")
+    return int(h) * 60 + int(m or 0)
+
+
+NIGHT_HOURS = tuple(clock(x) for x in env("NIGHT_HOURS", "2:00-10:30").split("-")[:2])  # a run may start between
+#   these two times of day...
+NIGHT_LATEST = clock(env("NIGHT_LATEST", "") or env("NIGHT_HOURS", "2:00-10:30").split("-")[1])  # ...and one that's
+#   going may carry on until this time to finish the night's pages
 NIGHT_START_SPREAD_MINUTES = env_num("NIGHT_START_SPREAD_MINUTES", 40.0)  # a night starts up to this long after
 #   the hour, at another minute each night
 NIGHT_PAGES = tuple(int(x) for x in re.findall(r"[0-9]+", env("NIGHT_PAGES", "925-950"))[:2])  # a night's pages: a
@@ -252,9 +264,15 @@ SESSION_KEY_WHERE = env("SESSION_KEY_WHERE", "the CL_SESSION_KEY secret")  # whe
 SESSION_SAVE_PAGES = int(env_num("SESSION_SAVE_PAGES", 150))  # the sign-in is saved again this often, and at the end
 SIGNIN_HELPER = env("SIGNIN_HELPER", "27.py")  # (what messages call the way to sign in)
 SIGNIN_REAL_CHROME = env_bool("SIGNIN_REAL_CHROME", False)  # sign in with the Chrome on that computer instead
-NIGHT = {"id": "", "quota": 0, "pages": 0, "stopped": "", "session": ""}  # tonight, for this account
-NIGHTS = {}  # (night, account) -> [pages, why it stopped, the sign-in's mark]: what this run knows, for COUNT_FILE
+REREAD_AFTER_HOURS = env_num("REREAD_AFTER_HOURS", 12.0)  # every night starts at the top of the list as it is
+#   then; a link is passed over only if it was opened less than this long ago (so: once a night, and a run that takes
+#   over later the same night carries on where the last one stopped)
+RETRY_DEAD_DAYS = env_num("RETRY_DEAD_DAYS", 7.0)  # a link that gave nothing MAX_TRIES nights running rests this long
+NIGHT = {"id": "", "quota": 0, "pages": 0, "stopped": "", "session": "", "list": ""}  # tonight, for this account
+NIGHTS = {}  # (night, account) -> [pages, why it stopped, the sign-in's mark, the list's mark]: what this run knows,
+#   for COUNT_FILE
 SESSION = {"state": None, "mark": ""}  # the account's sign-in in use, and the mark of its saved file
+LIST_NOW = {"mark": ""}  # the mark of the list as this run found it
 SESSION_KEYS = []
 
 
@@ -265,26 +283,34 @@ def night_number(night, what, lo, hi):
     return lo + int.from_bytes(digest[:4], "big") % (hi - lo + 1)
 
 
+def clock_text(minutes):
+    return f"{minutes // 60 % 24}:{minutes % 60:02d}"
+
+
 def night_now(now=None):
-    """(the night's name, True if pages may be opened at this hour). A night is named after the day it starts on in
-    NIGHT_ZONE; with hours 20-7, the small hours belong to the evening before."""
+    """(the night's name, True if a run may start now, True if a run that's going may open another page now).
+    A night is named after the day it starts on in NIGHT_ZONE; if the hours run over midnight, the small hours belong
+    to the evening before."""
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     zone = ZoneInfo(NIGHT_ZONE)
     t = datetime.fromtimestamp(now if now is not None else time.time(), zone)
     a, b = NIGHT_HOURS
-    if b - a >= 24:
-        return t.date().isoformat(), True
+    if b - a >= 1440:
+        return t.date().isoformat(), True, True
+    at = t.hour * 60 + t.minute
+    last = max(NIGHT_LATEST, b) if a < b else (NIGHT_LATEST if NIGHT_LATEST <= a else b)
     if a >= b:  # the hours run over midnight
-        day = t.date() - timedelta(days=1) if t.hour < b else t.date()
-        inside = t.hour >= a or t.hour < b
+        day = t.date() - timedelta(days=1) if at < max(b, last) else t.date()
+        start, go_on = (at >= a or at < b), (at >= a or at < max(b, last))
     else:
-        day, inside = t.date(), a <= t.hour < b
+        day, start, go_on = t.date(), a <= at < b, a <= at < last
     night = day.isoformat()
-    if inside and NIGHT_START_SPREAD_MINUTES > 0:
-        start = datetime(day.year, day.month, day.day, a, tzinfo=zone)
-        inside = t >= start + timedelta(minutes=night_number(night, "start", 0, int(NIGHT_START_SPREAD_MINUTES)))
-    return night, inside
+    if NIGHT_START_SPREAD_MINUTES > 0 and (start or go_on):
+        first = datetime(day.year, day.month, day.day, a // 60, a % 60, tzinfo=zone) + timedelta(
+            minutes=night_number(night, "start", 0, int(NIGHT_START_SPREAD_MINUTES)))
+        start, go_on = start and t >= first, go_on and t >= first
+    return night, start, go_on
 
 
 def night_quota(night):
@@ -296,14 +322,14 @@ def night_file():
 
 
 def load_counts():
-    """COUNT_FILE: {(night, account): [pages, why it stopped, the sign-in's mark]}."""
+    """COUNT_FILE: {(night, account): [pages, why it stopped, the sign-in's mark, the list's mark]}."""
     rows = {}
     if COUNT_FILE and os.path.isfile(COUNT_FILE):
         with open(COUNT_FILE, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
                 try:
                     rows[(r["night"], int(r["part"]))] = [int(r["pages"] or 0), r.get("stopped") or "",
-                                                          r.get("session") or ""]
+                                                          r.get("session") or "", r.get("list") or ""]
                 except (KeyError, ValueError):
                     pass
     return rows
@@ -320,7 +346,7 @@ def save_counts():
             rows[k] = list(mine)
     with open(COUNT_FILE, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["night", "part", "pages", "stopped", "session"])
+        w.writerow(["night", "part", "pages", "stopped", "session", "list"])
         for (night, part), row in sorted(rows.items())[-90 * max(1, PARTS):]:
             w.writerow([night, part] + row)
 
@@ -329,7 +355,7 @@ def note_night():
     """Tonight's count, kept on this machine after every page (so a crash can't lose more than the page in hand)."""
     if not NIGHT["id"]:
         return
-    NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"]]
+    NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"], NIGHT["list"]]
     try:
         with open(night_file(), "w", encoding="utf-8") as f:
             json.dump(dict(NIGHT, part=PART), f)
@@ -344,32 +370,85 @@ def recall_night():
             local = json.load(f)
         if local.get("id") and local.get("part") == PART:
             NIGHT.update(id=local["id"], quota=int(local.get("quota") or 0), pages=int(local.get("pages") or 0),
-                         stopped=local.get("stopped") or "", session=local.get("session") or "")
-            NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"]]
+                         stopped=local.get("stopped") or "", session=local.get("session") or "",
+                         list=local.get("list") or "")
+            NIGHTS[(NIGHT["id"], PART)] = [NIGHT["pages"], NIGHT["stopped"], NIGHT["session"], NIGHT["list"]]
     except (OSError, ValueError):
         pass
 
 
 def load_night():
     """Sets NIGHT for the night it is now: its number of pages, how many are used, whether it was stopped.
-    Returns True if pages may be opened at this hour."""
-    night, inside = night_now()
-    pages, stopped, session = load_counts().get((night, PART), [0, "", ""])
+    Returns True if a run may start at this hour."""
+    night, inside, _ = night_now()
+    pages, stopped, session, mark_ = load_counts().get((night, PART), [0, "", "", ""])
     known = NIGHTS.get((night, PART))
     if known is None:
         recall_night()
         known = NIGHTS.get((night, PART))
     if known is not None and known[0] >= pages:
-        pages, stopped, session = known
-    NIGHT.update(id=night, quota=night_quota(night), pages=pages, stopped=stopped, session=session)
+        pages, stopped, session, mark_ = known
+    NIGHT.update(id=night, quota=night_quota(night), pages=pages, stopped=stopped, session=session,
+                 list=LIST_NOW["mark"] or mark_)
     return inside
+
+
+def known_nights():
+    """Every night on record: COUNT_FILE and what this run knows itself."""
+    rows = load_counts()
+    rows.update({k: v for k, v in NIGHTS.items() if k not in rows or v[0] >= rows[k][0]})
+    return rows
+
+
+def hours_since(stamp):
+    """How long ago a progress record's time was, in hours (no time: very long ago)."""
+    try:
+        then = datetime.strptime(str(stamp), "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return 1e9
+    return (datetime.now(timezone.utc) - then).total_seconds() / 3600
+
+
+def list_mark(links):
+    """A short mark of the list as it is (which links, in which order) - to tell whether it has been changed."""
+    return hashlib.sha256("\n".join(key_of(u) for _, u in links).encode("utf-8")).hexdigest()[:10]
+
+
+def account_todo(mine, status, links):
+    """ACCOUNT_MODE: tonight's links - the list as it is now, from the top - and a few words on the rest.
+    Passed over: a link opened in the last REREAD_AFTER_HOURS (already done tonight), and one that gave nothing
+    MAX_TRIES nights running (for RETRY_DEAD_DAYS). A link read on an earlier night is opened again - the list is
+    made new for each night, so what's on it is what's wanted - unless the list hasn't changed since the last night
+    that opened pages: then that night's work isn't done twice, and the run carries on down the same list."""
+    mark_, night = list_mark(links), night_now()[0]
+    LIST_NOW["mark"] = NIGHT["list"] = mark_
+    before = sorted((n, row) for (n, part), row in known_nights().items() if part == PART and n < night and row[0] > 0)
+    same = bool(before) and before[-1][1][3] == mark_
+    todo, tonight, earlier, resting = [], 0, 0, 0
+    for row, link in mine:
+        r = status.get(key_of(link))
+        age = hours_since(r.get("time")) if r else 1e9
+        if r is None:
+            todo.append((row, link))
+        elif age < REREAD_AFTER_HOURS:
+            tonight += 1
+        elif same and is_done(r):
+            earlier += 1
+        elif r["status"] != "saved" and r["tries"] >= MAX_TRIES and age < RETRY_DEAD_DAYS * 24:
+            resting += 1
+        else:
+            todo.append((row, link))
+    words = ", ".join(w for w in (
+        f"{tonight:,} opened in the last {REREAD_AFTER_HOURS:g} hours" if tonight else "",
+        f"{earlier:,} read before on this same list (it hasn't changed since the night of {before[-1][0]})" if earlier else "",
+        f"{resting:,} resting after giving nothing {MAX_TRIES} nights running" if resting else "") if w)
+    return todo, words
 
 
 def last_signin_stop():
     """(night, the sign-in's mark) of the last night this account ended on the site's sign-in page, or None."""
-    rows = load_counts()
-    rows.update({k: v for k, v in NIGHTS.items() if k not in rows or v[0] >= rows[k][0]})
-    mine = sorted((night, row) for (night, part), row in rows.items() if part == PART and row[1] == "sign-in")
+    mine = sorted((night, row) for (night, part), row in known_nights().items()
+                  if part == PART and row[1] == "sign-in")
     return (mine[-1][0], mine[-1][1][2]) if mine else None
 
 
@@ -377,7 +456,8 @@ def account_gate():
     """ACCOUNT_MODE: "" if pages may be opened now, else why not. Leaves the account's saved sign-in in SESSION."""
     inside = load_night()
     if not inside and not TRY_PAGES:
-        return f"it's outside the night hours ({NIGHT_HOURS[0]}:00 to {NIGHT_HOURS[1]}:00, {NIGHT_ZONE})"
+        return (f"it's outside the hours a run may start in ({clock_text(NIGHT_HOURS[0])} to "
+                f"{clock_text(NIGHT_HOURS[1])}, {NIGHT_ZONE})")
     if NIGHT["pages"] >= NIGHT["quota"]:
         return f"tonight's pages are done ({NIGHT['pages']})"
     if NIGHT["stopped"] and NIGHT["stopped"] != "sign-in" and not TRY_PAGES:
@@ -811,6 +891,8 @@ def save_status(status, path=None):
 
 def status_rank(r):
     """Which of two records of the same link counts: a finished one, then the one with more tries, then the newer."""
+    if ACCOUNT_MODE:  # (a link is opened again on later nights: its newest record is the one that counts)
+        return r.get("time") or "", r.get("status") in ("saved", "not found"), to_int(r.get("tries"))
     return r.get("status") in ("saved", "not found"), to_int(r.get("tries")), r.get("time") or ""
 
 
@@ -918,12 +1000,13 @@ def plan(quiet=False):
     todo = [(r, u) for r, u in mine if not is_done(status.get(key_of(u)))]
     if NEWEST_FIRST:
         todo.reverse()
-    if ACCOUNT_MODE and todo:
-        why = account_gate()
-        if why:
-            if not quiet:
-                say(f"{len(links):,} links, {len(todo):,} to go - but nothing is opened now: {why}.")
-            return [], links, status
+    if ACCOUNT_MODE:  # tonight's links: the list as it is now, from the top
+        todo, words = account_todo(mine, status, links)
+        why = account_gate() if todo else ""
+        if not quiet:
+            say(f"{len(mine):,} links on the list" + (f" ({words})" if words else "") + f": {len(todo):,} to open, "
+                "from the top" + (f" - but nothing is opened now: {why}." if why else "."))
+        return ([] if why else todo), links, status
     if not quiet:
         share = f" (this machine's share: part {PART} of {PARTS}, {len(mine):,} links)" if PARTS > 1 else ""
         say(f"{len(links):,} links{share}: {len(mine) - len(todo):,} done, {len(todo):,} to go"
@@ -1330,7 +1413,7 @@ class Saver:
                     for link in links.get(key, ()):
                         r = self.status.get(key_of(link))
                         if r and r["status"] == "read":
-                            r.update(status="saved", tries=r["tries"] + 1)
+                            r.update(status="saved", tries=0 if ACCOUNT_MODE else r["tries"] + 1)
                     self.links.pop(key, None)
             self.saved += n
             self.saves += 1
@@ -2197,9 +2280,9 @@ async def account_pages(worker, job, seen):
         if time.time() > job.deadline:
             job.out_of_time = True
             return
-        night, inside = night_now()
-        if night != NIGHT["id"] or not (inside or TRY_PAGES):
-            say("The night hours are over - the rest waits for tonight.")
+        night, _, go_on = night_now()
+        if night != NIGHT["id"] or not (go_on or TRY_PAGES):
+            say(f"It's past {clock_text(max(NIGHT_LATEST, NIGHT_HOURS[1]))} - the rest waits for the next night.")
             return
         if NIGHT["pages"] >= NIGHT["quota"]:
             say(f"Tonight's pages are done ({NIGHT['pages']}) - the rest waits for tomorrow night.")
