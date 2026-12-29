@@ -268,6 +268,11 @@ REREAD_AFTER_HOURS = env_num("REREAD_AFTER_HOURS", 12.0)  # every night starts a
 #   then; a link is passed over only if it was opened less than this long ago (so: once a night, and a run that takes
 #   over later the same night carries on where the last one stopped)
 RETRY_DEAD_DAYS = env_num("RETRY_DEAD_DAYS", 7.0)  # a link that gave nothing MAX_TRIES nights running rests this long
+STOP_FOLDER = env("STOP_FOLDER", "cl-stops")  # in SHARE_REPO: when a night stops because pages in a row gave nothing,
+#   those pages' links and what each one said go here as one small file, for whoever keeps the list to look at
+STOP_REST_DAYS = env_num("STOP_REST_DAYS", 3.0)  # ...and those links rest this long, so the next night doesn't stop
+#   at the same place (they'd still be at the top of the list)
+STOP_STATUS = "stopped here"  # how such a link is written in the progress
 NIGHT = {"id": "", "quota": 0, "pages": 0, "stopped": "", "session": "", "list": ""}  # tonight, for this account
 NIGHTS = {}  # (night, account) -> [pages, why it stopped, the sign-in's mark, the list's mark]: what this run knows,
 #   for COUNT_FILE
@@ -424,7 +429,7 @@ def account_todo(mine, status, links):
     LIST_NOW["mark"] = NIGHT["list"] = mark_
     before = sorted((n, row) for (n, part), row in known_nights().items() if part == PART and n < night and row[0] > 0)
     same = bool(before) and before[-1][1][3] == mark_
-    todo, tonight, earlier, resting = [], 0, 0, 0
+    todo, tonight, earlier, resting, stopped = [], 0, 0, 0, 0
     for row, link in mine:
         r = status.get(key_of(link))
         age = hours_since(r.get("time")) if r else 1e9
@@ -434,6 +439,8 @@ def account_todo(mine, status, links):
             tonight += 1
         elif same and is_done(r):
             earlier += 1
+        elif r["status"] == STOP_STATUS and age < STOP_REST_DAYS * 24:
+            stopped += 1
         elif r["status"] != "saved" and r["tries"] >= MAX_TRIES and age < RETRY_DEAD_DAYS * 24:
             resting += 1
         else:
@@ -441,6 +448,7 @@ def account_todo(mine, status, links):
     words = ", ".join(w for w in (
         f"{tonight:,} opened in the last {REREAD_AFTER_HOURS:g} hours" if tonight else "",
         f"{earlier:,} read before on this same list (it hasn't changed since the night of {before[-1][0]})" if earlier else "",
+        f"{stopped:,} resting after a night stopped at them" if stopped else "",
         f"{resting:,} resting after giving nothing {MAX_TRIES} nights running" if resting else "") if w)
     return todo, words
 
@@ -614,6 +622,27 @@ async def keep_session(worker, job):
         say(f"Couldn't save the sign-in for the next night ({short(e)}); the last saved one stays.")
         return
     SESSION.update(state=new, mark=session_mark(text))
+
+
+async def save_stop(job, pages):
+    """A night stopped because pages in a row gave nothing: their links, and what each one said, are saved as one
+    file in STOP_FOLDER of SHARE_REPO (never in the log), and the links rest for STOP_REST_DAYS. True if saved."""
+    for p in pages:
+        r = job.status.get(key_of(p["link"]))
+        if r is None or r["status"] != "read":  # (a page that said "no card" is settled: it has its own record)
+            mark(job, p["row"], p["link"], STOP_STATUS, count_try=False)
+    stamp = datetime.now(timezone.utc)
+    doc = {"night": NIGHT["id"], "account": PART, "stopped": "nothing read",
+           "at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "rest_days": STOP_REST_DAYS,
+           "pages": [{"row": p["row"], "link": p["link"], "reason": p["reason"], "note": p["note"]} for p in pages]}
+    name = f"stop_{NIGHT['id']}_account{PART}_{int(stamp.timestamp() * 1000)}.json"
+    data = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
+    try:
+        await asyncio.to_thread(share_save, [(name, data)], STOP_FOLDER)
+        return True
+    except Exception as e:
+        say(f"Couldn't save the pages' links to {share_name()} ({short(e)}).")
+        return False
 
 
 def sort_records(reads, late=False):
@@ -2262,7 +2291,7 @@ async def account_loop(worker, job):
 
 
 async def account_pages(worker, job, seen):
-    bad, session, last_start = 0, 0, 0.0
+    bad, session, last_start, empty = 0, 0, 0.0, []
 
     def halt(word, text):
         job.stop = True
@@ -2353,8 +2382,22 @@ async def account_pages(worker, job, seen):
             halt("turned away", f"Row {row}: the site turned the address away ({status_name(kind)}).")
             return
         bad = 0 if read else bad + 1
+        if read:
+            empty = []
+        else:
+            notes = [str(rec.get("note") or "") for rec in (reads or {}).values() if isinstance(rec, dict)]
+            empty.append({"row": row, "link": url, "note": next((n for n in notes if n), ""),
+                          "reason": (", ".join(sorted(set(reasons))) if reasons else
+                                     "page didn't load" if kind in ("page_error", "error") else
+                                     status_name(kind) if kind else "the extension left nothing")})
         if bad >= BAD_IN_A_ROW:
-            halt("nothing read", f"{bad} pages in a row with nothing read.")
+            saved = await save_stop(job, empty[-BAD_IN_A_ROW:])
+            rows = " and ".join(str(p["row"]) for p in empty[-BAD_IN_A_ROW:])
+            job.stop_detail = (f"rows {rows} gave nothing ({'; '.join(p['reason'] for p in empty[-BAD_IN_A_ROW:])})"
+                               + (f". Their links are saved in {share_name()}, folder {STOP_FOLDER}, and rest "
+                                  f"{STOP_REST_DAYS:g} days so the next night doesn't stop at the same place"
+                                  if saved else ""))
+            halt("nothing read", f"{bad} pages in a row with nothing read: {job.stop_detail}.")
             return
         if seen["good"] and session % SESSION_SAVE_PAGES == 0:
             await keep_session(worker, job)
@@ -2610,7 +2653,9 @@ async def open_links():
                 + (f"; stopped for the night: {NIGHT['stopped']}." if NIGHT["stopped"] else "."))
             if NIGHT["stopped"] in ALERT_STOPS:  # (a failed run gets noticed)
                 job.problem = job.problem or (f"Stopped for the night after {NIGHT['pages']} pages: "
-                                              f"{NIGHT['stopped']}. Nothing more is opened until tomorrow night"
+                                              f"{NIGHT['stopped']}"
+                                              + (f" - {job.stop_detail}" if getattr(job, "stop_detail", "") else "")
+                                              + ". Nothing more is opened until tomorrow night"
                                               + (f", and not before account {PART} is signed in again with "
                                                  f"{SIGNIN_HELPER} on the Mac." if NIGHT["stopped"] == "sign-in" else "."))
         if unsaved:

@@ -68,7 +68,9 @@ env:
   PACE_JITTER_SECONDS: "6" # ...plus up to this much, at random
   SLOW_START_PAGES: "10" # the first pages of a session...
   SLOW_START_SECONDS: "30" # ...are this far apart
-  BAD_IN_A_ROW: "2" # this many pages in a row with nothing read: it stops for the night
+  BAD_IN_A_ROW: "2" # this many pages in a row with nothing read: it stops for the night...
+  STOP_FOLDER: "cl-stops" # ...saves those pages' links, and what each one said, as one file in this folder of scan-results...
+  STOP_REST_DAYS: "3" # ...and lets them rest this long, so the next night doesn't stop at the same place
   TRY_PAGES: ${{ github.event.inputs.try || '0' }}
   SESSION_FOLDER: "cl-session" # in scan-results: each account's saved sign-in, locked
   BROWSERS: "1"
